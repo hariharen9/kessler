@@ -1,607 +1,915 @@
 package engine
 
 import (
-	"bytes"
+	"context"
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
+// universalSkipDirs are never scanned for nested projects because they are
+// VCS internals, OS recycle bins, or dependency trees.
+// Generic build names like "build", "out", "bin", "packages", "env" are NOT skipped globally;
+// they are only skipped when they belong to a matched project rule.
+var universalSkipDirs = map[string]bool{
+	".git":                      true,
+	".hg":                       true,
+	".svn":                      true,
+	"node_modules":              true,
+	"$RECYCLE.BIN":              true,
+	"System Volume Information": true,
+}
+
+// Scanner walks directory trees using merged ecosystem rules and safety checks.
 type Scanner struct {
 	Config     Config
 	Exclusions []string
+	gitCache   *GitSafetyCache
 }
 
+// NewScanner creates a Scanner from a single YAML rule payload.
 func NewScanner(rulesData []byte) (*Scanner, error) {
-	var config Config
-	if err := yaml.Unmarshal(rulesData, &config); err != nil {
+	cfg, err := ParseConfig(rulesData)
+	if err != nil {
 		return nil, err
 	}
-
-	return &Scanner{Config: config}, nil
+	if err := ValidateConfig(cfg); err != nil {
+		return nil, err
+	}
+	return &Scanner{
+		Config:   cfg,
+		gitCache: NewGitSafetyCache(),
+	}, nil
 }
 
-// NewScannerMerged creates a Scanner from base rules, optionally merging community and user rules on top.
+// NewScannerMerged creates a Scanner from base rules with community and user overrides merged on top.
 func NewScannerMerged(baseData, communityData, userRulesData []byte, exclusions []string) (*Scanner, error) {
-	var config Config
-	if err := yaml.Unmarshal(baseData, &config); err != nil {
-		return nil, err
+	baseCfg, err := ParseConfig(baseData)
+	if err != nil {
+		return nil, fmt.Errorf("base rules: %w", err)
 	}
+	cfg := baseCfg
 
-	// Layer 2: Community Rules
 	if len(communityData) > 0 {
-		var communityConfig Config
-		if err := yaml.Unmarshal(communityData, &communityConfig); err != nil {
+		communityCfg, err := ParseConfig(communityData)
+		if err != nil {
 			return nil, fmt.Errorf("community rules: %w", err)
 		}
-		config = MergeConfigs(config, communityConfig)
+		if err := ValidateConfig(communityCfg); err != nil {
+			return nil, fmt.Errorf("community rules: %w", err)
+		}
+		cfg = MergeConfigs(cfg, communityCfg)
 	}
 
-	// Layer 3: User Rules (Highest Priority)
 	if len(userRulesData) > 0 {
-		var userConfig Config
-		if err := yaml.Unmarshal(userRulesData, &userConfig); err != nil {
+		userCfg, err := ParseConfig(userRulesData)
+		if err != nil {
 			return nil, fmt.Errorf("user rules: %w", err)
 		}
-		config = MergeConfigs(config, userConfig)
-	}
-
-	return &Scanner{Config: config, Exclusions: exclusions}, nil
-}
-
-func (s *Scanner) Scan(roots []string) ([]Project, error) {
-	var projects []Project
-	var lastErr error
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-
-	// Limit concurrency for heavy tasks (git checks, recursive size calculations)
-	maxWorkers := runtime.NumCPU() * 2
-	if maxWorkers < 4 {
-		maxWorkers = 4
-	}
-	sem := make(chan struct{}, maxWorkers)
-
-	for _, root := range roots {
-		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-
-			if !d.IsDir() {
-				return nil
-			}
-
-			// .kesslerignore support: never scan this specific folder
-			if _, err := os.Stat(filepath.Join(path, ".kesslerignore")); err == nil {
-				return filepath.SkipDir
-			}
-
-			// CLI/Persistent exclusions
-			for _, pattern := range s.Exclusions {
-				if matched, _ := filepath.Match(pattern, d.Name()); matched {
-					return filepath.SkipDir
-				}
-				// Also check full path for absolute/nested exclusions
-				if strings.Contains(path, pattern) {
-					return filepath.SkipDir
-				}
-			}
-
-			for _, rule := range s.Config.Rules {
-				for _, target := range rule.Targets {
-					if strings.Contains(target.Path, "*") || strings.Contains(target.Path, "?") {
-						if matched, _ := filepath.Match(target.Path, d.Name()); matched {
-							return filepath.SkipDir
-						}
-					} else if d.Name() == target.Path {
-						return filepath.SkipDir
-					}
-				}
-			}
-
-			matchedRule := s.matchRule(path)
-			if matchedRule != nil {
-				wg.Add(1)
-				go func(p string, rule *Rule) {
-					defer wg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-
-					project := Project{
-						Path: p,
-						Type: rule.Name,
-					}
-
-					for _, target := range rule.Targets {
-						// --- DANGER ZONE SAFETY NET ---
-						// If the target exactly matches a known danger zone, skip it entirely
-						isDangerous := false
-						for _, dangerItem := range s.Config.DangerZone {
-							if target.Path == dangerItem {
-								isDangerous = true
-								break
-							}
-						}
-						if isDangerous {
-							continue
-						}
-
-						var targetPaths []string
-						if strings.Contains(target.Path, "*") || strings.Contains(target.Path, "?") {
-							matches, _ := filepath.Glob(filepath.Join(p, target.Path))
-							targetPaths = append(targetPaths, matches...)
-						} else {
-							targetPaths = append(targetPaths, filepath.Join(p, target.Path))
-						}
-
-						for _, targetPath := range targetPaths {
-							if info, err := os.Stat(targetPath); err == nil {
-								// --- THE GIT SAFETY NET ---
-								// If the target directory contains files tracked by Git, DO NOT touch it.
-								if s.isTrackedByGit(p, targetPath) {
-									continue
-								}
-
-								size, modTime := s.calculateSizeAndModTime(targetPath, info)
-								if size > 0 {
-									project.Artifacts = append(project.Artifacts, Artifact{
-										Path:    targetPath,
-										Size:    size,
-										Tier:    target.Tier,
-										ModTime: modTime,
-									})
-									project.TotalSize += size
-
-									// Update project's last modified time
-									if project.LastModTime.IsZero() || modTime.After(project.LastModTime) {
-										project.LastModTime = modTime
-									}
-								}
-							}
-						}
-					}
-
-					// --- GITIGNORE SCANNING ---
-					// Find ignored items not already captured by rules
-					ignoredArtifacts := s.scanGitIgnored(p, project.Artifacts)
-					project.Artifacts = append(project.Artifacts, ignoredArtifacts...)
-					for _, a := range ignoredArtifacts {
-						project.TotalSize += a.Size
-						if project.LastModTime.IsZero() || a.ModTime.After(project.LastModTime) {
-							project.LastModTime = a.ModTime
-						}
-					}
-
-					if len(project.Artifacts) > 0 {
-						mu.Lock()
-						projects = append(projects, project)
-						mu.Unlock()
-					}
-				}(path, matchedRule)
-			}
-
-			return nil
-		})
-		if err != nil {
-			lastErr = err
+		if err := ValidateConfig(userCfg); err != nil {
+			return nil, fmt.Errorf("user rules: %w", err)
 		}
+		cfg = MergeConfigs(cfg, userCfg)
 	}
 
-	wg.Wait()
-	return projects, lastErr
+	return &Scanner{
+		Config:     cfg,
+		Exclusions: exclusions,
+		gitCache:   NewGitSafetyCache(),
+	}, nil
 }
 
-// ScanProgress reports live scanning progress.
-type ScanProgress struct {
-	DirsChecked   int
-	ProjectsFound int
-	CurrentDir    string
-	LatestProject string
-	TotalSize     int64
+type scanJob struct {
+	path           string
+	matches        []matchedRuleInfo
+	entries        []os.DirEntry
+	includeGlobals bool
 }
 
-// ScanWithProgress is like Scan but sends progress updates through a channel.
-func (s *Scanner) ScanWithProgress(roots []string, progress chan<- ScanProgress) ([]Project, error) {
-	var projects []Project
-	var dirsChecked int64
-	var lastErr error
-	var wg sync.WaitGroup
-	var mu sync.Mutex
+// Scan discovers projects and cleanable artifacts across roots with bounded concurrency,
+// context cancellation, multi-rule matching, scoped subtree skipping, batched git safety,
+// source-based staleness detection, and monorepo workspace grouping.
+func (s *Scanner) Scan(ctx context.Context, roots []string, opts ScanOptions, onProgress func(ScanProgress)) ([]Project, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.gitCache == nil {
+		s.gitCache = NewGitSafetyCache()
+	}
 
+	start := time.Now()
 	maxWorkers := runtime.NumCPU() * 2
 	if maxWorkers < 4 {
 		maxWorkers = 4
 	}
-	sem := make(chan struct{}, maxWorkers)
+	if maxWorkers > 16 {
+		maxWorkers = 16
+	}
 
-	for _, root := range roots {
-		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
+	jobs := make(chan scanJob, maxWorkers*4)
+	var projects []Project
+	var workspaces []string
+	var mu sync.Mutex
+	var wsMu sync.Mutex
+	var dirsChecked int64
+	var projectsFound int64
+	var totalSizeFound int64
+	var lastErr error
 
-			if !d.IsDir() {
-				return nil
-			}
-
-			// .kesslerignore support
-			if _, err := os.Stat(filepath.Join(path, ".kesslerignore")); err == nil {
-				return filepath.SkipDir
-			}
-
-			// CLI/Persistent exclusions
-			for _, pattern := range s.Exclusions {
-				if matched, _ := filepath.Match(pattern, d.Name()); matched {
-					return filepath.SkipDir
+	var wg sync.WaitGroup
+	for i := 0; i < maxWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				if ctx.Err() != nil {
+					continue
 				}
-				if strings.Contains(path, pattern) {
-					return filepath.SkipDir
+				proj, ok := s.inspectProject(ctx, job)
+				if !ok {
+					continue
 				}
-			}
-
-			atomic.AddInt64(&dirsChecked, 1)
-
-			for _, rule := range s.Config.Rules {
-				for _, target := range rule.Targets {
-					if strings.Contains(target.Path, "*") || strings.Contains(target.Path, "?") {
-						if matched, _ := filepath.Match(target.Path, d.Name()); matched {
-							return filepath.SkipDir
-						}
-					} else if d.Name() == target.Path {
-						return filepath.SkipDir
-					}
-				}
-			}
-
-			currentDirs := atomic.LoadInt64(&dirsChecked)
-			if currentDirs%50 == 0 {
 				mu.Lock()
-				var totalSize int64
-				for _, p := range projects {
-					totalSize += p.TotalSize
-				}
-				pCount := len(projects)
+				projects = append(projects, proj)
 				mu.Unlock()
 
-				progress <- ScanProgress{
-					DirsChecked:   int(currentDirs),
-					ProjectsFound: pCount,
-					CurrentDir:    path,
-					TotalSize:     totalSize,
+				pCount := atomic.AddInt64(&projectsFound, 1)
+				sz := atomic.AddInt64(&totalSizeFound, proj.TotalSize)
+				if onProgress != nil {
+					onProgress(ScanProgress{
+						DirsChecked:   int(atomic.LoadInt64(&dirsChecked)),
+						ProjectsFound: int(pCount),
+						CurrentDir:    proj.Path,
+						LatestProject: filepath.Base(proj.Path),
+						TotalSize:     sz,
+						Elapsed:       time.Since(start),
+					})
+				}
+			}
+		}()
+	}
+
+	// Scoped target skipping: only skip directories that are literal targets of an
+	// already-matched parent project (never globally skip "build", "out", "bin", etc.).
+	skipSubtrees := make(map[string]struct{})
+	seenProjects := make(map[string]struct{})
+
+	for _, root := range roots {
+		if ctx.Err() != nil {
+			break
+		}
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			absRoot = root
+		}
+		absRoot = filepath.Clean(absRoot)
+
+		walkErr := filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil || !d.IsDir() {
+				return nil
+			}
+
+			cleaned := filepath.Clean(path)
+			if _, shouldSkip := skipSubtrees[cleaned]; shouldSkip {
+				delete(skipSubtrees, cleaned)
+				return filepath.SkipDir
+			}
+
+			// Never skip the explicit scan root itself (even if named "out" or "bin").
+			if cleaned != absRoot {
+				if universalSkipDirs[d.Name()] {
+					return filepath.SkipDir
+				}
+				if s.isExcluded(cleaned, d.Name()) {
+					return filepath.SkipDir
 				}
 			}
 
-			matchedRule := s.matchRule(path)
-			if matchedRule != nil {
-				wg.Add(1)
-				go func(p string, rule *Rule) {
-					defer wg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
+			// .kesslerignore support: skip this directory and everything beneath it.
+			if _, statErr := os.Stat(filepath.Join(cleaned, ".kesslerignore")); statErr == nil {
+				return filepath.SkipDir
+			}
 
-					project := Project{
-						Path: p,
-						Type: rule.Name,
-					}
+			// Avoid scanning the same project twice when overlapping roots are passed.
+			if _, dup := seenProjects[cleaned]; dup {
+				return filepath.SkipDir
+			}
 
-					for _, target := range rule.Targets {
-						isDangerous := false
-						for _, dangerItem := range s.Config.DangerZone {
-							if target.Path == dangerItem {
-								isDangerous = true
-								break
-							}
-						}
-						if isDangerous {
+			dirs := atomic.AddInt64(&dirsChecked, 1)
+			if onProgress != nil && dirs%40 == 0 {
+				onProgress(ScanProgress{
+					DirsChecked:   int(dirs),
+					ProjectsFound: int(atomic.LoadInt64(&projectsFound)),
+					CurrentDir:    cleaned,
+					TotalSize:     atomic.LoadInt64(&totalSizeFound),
+					Elapsed:       time.Since(start),
+				})
+			}
+
+			entries, err := os.ReadDir(cleaned)
+			if err != nil {
+				return nil
+			}
+
+			if isWorkspaceRoot(cleaned, entries) {
+				wsMu.Lock()
+				workspaces = append(workspaces, cleaned)
+				wsMu.Unlock()
+			}
+
+			matches := s.matchRules(cleaned, entries)
+			if len(matches) == 0 && !opts.IncludeGlobalTargets {
+				return nil
+			}
+
+			if len(matches) > 0 {
+				seenProjects[cleaned] = struct{}{}
+				// Add matched literal directory targets to scoped skipSubtrees so we don't
+				// descend into target/ or .venv/ or waste I/O matching nested manifests inside them.
+				for _, m := range matches {
+					for _, t := range m.rule.Targets {
+						if hasGlobMeta(t.Path) {
 							continue
 						}
-
-						var targetPaths []string
-						if strings.Contains(target.Path, "*") || strings.Contains(target.Path, "?") {
-							matches, _ := filepath.Glob(filepath.Join(p, target.Path))
-							targetPaths = append(targetPaths, matches...)
-						} else {
-							targetPaths = append(targetPaths, filepath.Join(p, target.Path))
-						}
-
-						for _, targetPath := range targetPaths {
-							if info, err := os.Stat(targetPath); err == nil {
-								if s.isTrackedByGit(p, targetPath) {
-									continue
-								}
-
-								size, modTime := s.calculateSizeAndModTime(targetPath, info)
-								if size > 0 {
-									project.Artifacts = append(project.Artifacts, Artifact{
-										Path:    targetPath,
-										Size:    size,
-										Tier:    target.Tier,
-										ModTime: modTime,
-									})
-									project.TotalSize += size
-
-									if project.LastModTime.IsZero() || modTime.After(project.LastModTime) {
-										project.LastModTime = modTime
-									}
-								}
-							}
-						}
+						targetFull := filepath.Clean(filepath.Join(cleaned, filepath.FromSlash(t.Path)))
+						skipSubtrees[targetFull] = struct{}{}
 					}
+				}
+			}
 
-					ignoredArtifacts := s.scanGitIgnored(p, project.Artifacts)
-					project.Artifacts = append(project.Artifacts, ignoredArtifacts...)
-					for _, a := range ignoredArtifacts {
-						project.TotalSize += a.Size
-						if project.LastModTime.IsZero() || a.ModTime.After(project.LastModTime) {
-							project.LastModTime = a.ModTime
-						}
-					}
+			// If we only have IncludeGlobalTargets and no matched rules, check whether
+			// any global target actually exists right here before enqueueing a job.
+			if len(matches) == 0 && opts.IncludeGlobalTargets && !s.hasAnyGlobalTarget(entries) {
+				return nil
+			}
 
-					if len(project.Artifacts) > 0 {
-						mu.Lock()
-						projects = append(projects, project)
-						var totalSize int64
-						for _, p := range projects {
-							totalSize += p.TotalSize
-						}
-						pCount := len(projects)
-						mu.Unlock()
-
-						progress <- ScanProgress{
-							DirsChecked:   int(atomic.LoadInt64(&dirsChecked)),
-							ProjectsFound: pCount,
-							CurrentDir:    p,
-							LatestProject: filepath.Base(p),
-							TotalSize:     totalSize,
-						}
-					}
-				}(path, matchedRule)
+			select {
+			case jobs <- scanJob{
+				path:           cleaned,
+				matches:        matches,
+				entries:        entries,
+				includeGlobals: opts.IncludeGlobalTargets,
+			}:
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 
 			return nil
 		})
-		if err != nil {
-			lastErr = err
+		if walkErr != nil && walkErr != context.Canceled && walkErr != context.DeadlineExceeded {
+			lastErr = walkErr
 		}
 	}
 
+	close(jobs)
 	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Assign enclosing monorepo WorkspaceRoot to nested projects.
+	if len(workspaces) > 0 {
+		assignWorkspaces(projects, workspaces)
+	}
+
+	// Stable deterministic ordering (largest first, then path).
+	sort.Slice(projects, func(i, j int) bool {
+		if projects[i].TotalSize != projects[j].TotalSize {
+			return projects[i].TotalSize > projects[j].TotalSize
+		}
+		return projects[i].Path < projects[j].Path
+	})
+
 	return projects, lastErr
 }
 
-func (s *Scanner) matchRule(dir string) *Rule {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-
-	entryMap := make(map[string]bool)
-	for _, e := range entries {
-		entryMap[e.Name()] = true
-	}
-
-	for i := range s.Config.Rules {
-		rule := &s.Config.Rules[i]
-		if len(rule.Triggers) == 0 {
+func (s *Scanner) isExcluded(fullPath, baseName string) bool {
+	for _, pattern := range s.Exclusions {
+		if pattern == "" {
 			continue
 		}
-		for _, trigger := range rule.Triggers {
-			if strings.Contains(trigger, "*") || strings.Contains(trigger, "?") {
-				for e := range entryMap {
-					if matched, _ := filepath.Match(trigger, e); matched {
-						return rule
-					}
-				}
-			} else if entryMap[trigger] {
-				return rule
-			}
+		if matched, _ := filepath.Match(pattern, baseName); matched {
+			return true
+		}
+		if strings.Contains(filepath.ToSlash(fullPath), filepath.ToSlash(pattern)) {
+			return true
 		}
 	}
-	return nil
+	return false
 }
 
-func (s *Scanner) calculateSizeAndModTime(path string, info fs.FileInfo) (int64, time.Time) {
-	var size int64
-	var latestModTime time.Time
-
-	if !info.IsDir() {
-		return info.Size(), info.ModTime()
-	}
-
-	filepath.WalkDir(path, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if info, err := d.Info(); err == nil {
-			if !info.IsDir() {
-				size += info.Size()
-			}
-			if modTime := info.ModTime(); modTime.After(latestModTime) {
-				latestModTime = modTime
-			}
-		}
-		return nil
-	})
-
-	// If empty directory, just return the directory's modtime
-	if latestModTime.IsZero() {
-		latestModTime = info.ModTime()
-	}
-
-	return size, latestModTime
-}
-
-// isTrackedByGit checks if a specific artifact path contains files tracked by Git.
-func (s *Scanner) isTrackedByGit(projectRoot, artifactPath string) bool {
-	// git ls-files <path> returns a list of tracked files inside that path.
-	cmd := exec.Command("git", "ls-files", artifactPath)
-	cmd.Dir = projectRoot
-	out, err := cmd.Output()
-	if err != nil {
-		// If git errors out (e.g. not a git repo), we assume it's untracked.
+func (s *Scanner) hasAnyGlobalTarget(entries []os.DirEntry) bool {
+	if len(s.Config.GlobalTargets) == 0 || len(entries) == 0 {
 		return false
 	}
-	// If the output contains text, it means Git is tracking something inside this folder!
-	return len(bytes.TrimSpace(out)) > 0
+	entrySet := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		entrySet[e.Name()] = true
+	}
+	for _, gt := range s.Config.GlobalTargets {
+		if hasGlobMeta(gt.Path) {
+			for name := range entrySet {
+				if m, _ := filepath.Match(gt.Path, name); m {
+					return true
+				}
+			}
+		} else if entrySet[gt.Path] {
+			return true
+		}
+	}
+	return false
 }
 
-// scanGitIgnored finds gitignored directories not already covered by rule-based artifacts.
-// SAFETY: Only considers ignored DIRECTORIES, not individual files.
-// Individual ignored files (like .env, lockfiles) are never surfaced.
-func (s *Scanner) scanGitIgnored(projectRoot string, existingArtifacts []Artifact) []Artifact {
-	// Get list of ignored directories
-	cmd := exec.Command("git", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory")
-	cmd.Dir = projectRoot
-	out, err := cmd.Output()
-	if err != nil {
-		return nil // Not a git repo or git error
+type mergedCandidate struct {
+	target   RuleTarget
+	ruleName string
+}
+
+func (s *Scanner) collectCandidates(matches []matchedRuleInfo, includeGlobals bool) []mergedCandidate {
+	byPath := make(map[string]mergedCandidate)
+	order := make([]string, 0)
+
+	add := func(t RuleTarget, ruleName string) {
+		norm := NormalizeTargetPath(t.Path)
+		if existing, ok := byPath[norm]; ok {
+			// When multiple rules match the same path, keep the more conservative tier.
+			if tierRank(t.Tier) > tierRank(existing.target.Tier) {
+				existing.target.Tier = t.Tier
+				if t.Category != "" {
+					existing.target.Category = t.Category
+				}
+				existing.ruleName = ruleName
+				byPath[norm] = existing
+			}
+			return
+		}
+		t.Path = norm
+		if t.Category == "" {
+			t.Category = InferCategory(t)
+		}
+		byPath[norm] = mergedCandidate{target: t, ruleName: ruleName}
+		order = append(order, norm)
 	}
 
-	output := strings.TrimSpace(string(out))
-	if output == "" {
+	for _, m := range matches {
+		for _, t := range m.rule.Targets {
+			add(t, m.rule.Name)
+		}
+	}
+	if includeGlobals {
+		for _, gt := range s.Config.GlobalTargets {
+			add(gt, "OS & Editor Caches")
+		}
+	}
+
+	out := make([]mergedCandidate, 0, len(order))
+	for _, k := range order {
+		out = append(out, byPath[k])
+	}
+	return out
+}
+
+func (s *Scanner) inspectProject(ctx context.Context, job scanJob) (Project, bool) {
+	types := make([]string, 0, len(job.matches))
+	for _, m := range job.matches {
+		types = append(types, m.rule.Name)
+	}
+	primaryType := "OS & Editor Caches"
+	if len(types) > 0 {
+		primaryType = types[0]
+	}
+
+	candidates := s.collectCandidates(job.matches, job.includeGlobals)
+	targetRelSet := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		targetRelSet[strings.ToLower(c.target.Path)] = true
+	}
+
+	gitRoot := s.gitCache.FindRepoRoot(job.path)
+	project := Project{
+		Path:    job.path,
+		Type:    primaryType,
+		Types:   types,
+		GitRoot: gitRoot,
+	}
+
+	seenAbs := make(map[string]bool)
+
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return Project{}, false
+		}
+		target := cand.target
+
+		if dangerous, _ := IsDangerZone(target.Path, s.Config.DangerZone); dangerous {
+			continue
+		}
+
+		var targetPaths []string
+		if hasGlobMeta(target.Path) {
+			matches, _ := filepath.Glob(filepath.Join(job.path, filepath.FromSlash(target.Path)))
+			targetPaths = append(targetPaths, matches...)
+		} else {
+			targetPaths = append(targetPaths, filepath.Join(job.path, filepath.FromSlash(target.Path)))
+		}
+
+		for _, targetPath := range targetPaths {
+			targetPath = filepath.Clean(targetPath)
+			if seenAbs[targetPath] {
+				continue
+			}
+
+			// Use Lstat first so we never follow symlinks escaping the project root.
+			linfo, err := os.Lstat(targetPath)
+			if err != nil {
+				continue
+			}
+			if !IsWithinRoot(job.path, targetPath) {
+				continue
+			}
+
+			rel, err := filepath.Rel(job.path, targetPath)
+			if err != nil {
+				continue
+			}
+			normRel := NormalizeTargetPath(rel)
+			if dangerous, _ := IsDangerZone(normRel, s.Config.DangerZone); dangerous {
+				continue
+			}
+			if s.gitCache.IsTracked(ctx, job.path, targetPath) {
+				continue
+			}
+			// Guard against nested .git or untracked secrets sitting inside build/output dirs.
+			if linfo.IsDir() {
+				if hasDanger, _ := HasImmediateDangerContent(targetPath, target.Category, s.Config.DangerZone); hasDanger {
+					continue
+				}
+			}
+
+			info := linfo
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				if sinfo, serr := os.Stat(targetPath); serr == nil {
+					info = sinfo
+				} else {
+					continue
+				}
+			}
+
+			size, modTime := calculateSizeAndModTime(ctx, targetPath, info)
+			if size <= 0 {
+				continue
+			}
+
+			seenAbs[targetPath] = true
+			project.Artifacts = append(project.Artifacts, Artifact{
+				Path:     targetPath,
+				RelPath:  normRel,
+				Size:     size,
+				Tier:     target.Tier,
+				Category: target.Category,
+				ModTime:  modTime,
+				RuleName: cand.ruleName,
+			})
+			project.TotalSize += size
+			if modTime.After(project.ArtifactModTime) {
+				project.ArtifactModTime = modTime
+			}
+		}
+	}
+
+	// Only scan gitignored directories for matched project directories (not random parent folders).
+	if len(job.matches) > 0 {
+		ignored := s.findGitIgnored(ctx, job.path, project.Artifacts)
+		for _, a := range ignored {
+			project.Artifacts = append(project.Artifacts, a)
+			project.TotalSize += a.Size
+			if a.ModTime.After(project.ArtifactModTime) {
+				project.ArtifactModTime = a.ModTime
+			}
+		}
+	}
+
+	// Deduplicate any nested artifact paths so sizes are never double-counted.
+	project.Artifacts = deduplicateNestedArtifacts(project.Artifacts)
+	var recomputedTotal int64
+	var latestArtifact time.Time
+	for _, a := range project.Artifacts {
+		recomputedTotal += a.Size
+		if a.ModTime.After(latestArtifact) {
+			latestArtifact = a.ModTime
+		}
+	}
+	project.TotalSize = recomputedTotal
+	project.ArtifactModTime = latestArtifact
+
+	if len(project.Artifacts) == 0 {
+		return Project{}, false
+	}
+
+	// Compute true project activity time from source files & git HEAD commit, not artifact mtime.
+	sourceMod := computeSourceModTime(job.path, job.entries, targetRelSet)
+	if gitCommit := s.gitCache.LastCommitTime(ctx, job.path); gitCommit.After(sourceMod) {
+		sourceMod = gitCommit
+	}
+	project.SourceModTime = sourceMod
+	if !sourceMod.IsZero() {
+		project.LastModTime = sourceMod
+	} else {
+		project.LastModTime = project.ArtifactModTime
+	}
+
+	// Keep artifacts ordered largest-first for cleaner previews.
+	sort.Slice(project.Artifacts, func(i, j int) bool {
+		return project.Artifacts[i].Size > project.Artifacts[j].Size
+	})
+
+	return project, true
+}
+
+func (s *Scanner) findGitIgnored(ctx context.Context, projectRoot string, existing []Artifact) []Artifact {
+	ignoredRels := s.gitCache.IgnoredDirsInProject(ctx, projectRoot)
+	if len(ignoredRels) == 0 {
 		return nil
 	}
 
-	// Build list of absolute paths of existing artifacts to prevent nested duplicates
-	var existingAbsPaths []string
-	for _, a := range existingArtifacts {
-		if abs, err := filepath.Abs(a.Path); err == nil {
-			existingAbsPaths = append(existingAbsPaths, abs)
-		} else {
-			existingAbsPaths = append(existingAbsPaths, a.Path)
-		}
+	existingAbs := make([]string, 0, len(existing))
+	for _, a := range existing {
+		existingAbs = append(existingAbs, filepath.Clean(a.Path))
 	}
 
-	// Build set of all known rule target paths to filter out
-	ruleTargetSet := make(map[string]bool)
+	// Exclude known rule targets, triggers, and danger zone entries.
+	known := make(map[string]bool)
 	for _, rule := range s.Config.Rules {
-		for _, target := range rule.Targets {
-			ruleTargetSet[target.Path] = true
+		for _, t := range rule.Targets {
+			known[NormalizeTargetPath(t.Path)] = true
 		}
-		// Also exclude trigger files (package.json, Cargo.toml, etc.)
-		for _, trigger := range rule.Triggers {
-			ruleTargetSet[trigger] = true
+		for _, trig := range rule.Triggers {
+			known[NormalizeTargetPath(trig)] = true
 		}
 	}
-
-	// Also add danger zone items
-	for _, d := range s.Config.DangerZone {
-		ruleTargetSet[d] = true
+	for _, gt := range s.Config.GlobalTargets {
+		known[NormalizeTargetPath(gt.Path)] = true
 	}
 
-	var artifacts []Artifact
-	lines := strings.Split(output, "\n")
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	var out []Artifact
+	for _, rel := range ignoredRels {
+		if ctx.Err() != nil {
+			break
+		}
+		norm := NormalizeTargetPath(rel)
+		if norm == "" || norm == "." {
 			continue
 		}
-
-		// SAFETY: Only consider directory entries (they have a trailing slash).
-		// Individual files like .env, lockfiles, configs must NEVER be surfaced.
-		if !strings.HasSuffix(line, "/") {
-			continue
-		}
-
-		// Remove trailing slash from directory entries
-		cleanName := strings.TrimSuffix(line, "/")
-		targetPath := filepath.Join(projectRoot, cleanName)
-		
-		absTarget, err := filepath.Abs(targetPath)
-		if err != nil {
-			absTarget = targetPath
-		}
-
-		// Skip if already covered by existing artifacts (exact or parent directory)
-		isCovered := false
-		for _, existingAbs := range existingAbsPaths {
-			if absTarget == existingAbs || strings.HasPrefix(absTarget, existingAbs+string(filepath.Separator)) {
-				isCovered = true
+		// Never surface anything deeper than direct project scope if it's already covered by an existing artifact.
+		targetPath := filepath.Clean(filepath.Join(projectRoot, filepath.FromSlash(norm)))
+		covered := false
+		for _, ex := range existingAbs {
+			if targetPath == ex || strings.HasPrefix(targetPath, ex+string(filepath.Separator)) {
+				covered = true
 				break
 			}
 		}
-		if isCovered {
+		if covered {
 			continue
 		}
 
-		// Skip if already covered by rule strings directly
-		if ruleTargetSet[cleanName] {
+		// Skip rule-known targets and globs (they were already evaluated, possibly skipped for safety).
+		if known[norm] || known[filepath.Base(filepath.FromSlash(norm))] {
 			continue
 		}
-
-		// Also check against globs in ruleTargetSet
-		isMatchedGlob := false
-		for k := range ruleTargetSet {
-			if strings.Contains(k, "*") || strings.Contains(k, "?") {
-				if matched, _ := filepath.Match(k, cleanName); matched {
-					isMatchedGlob = true
+		matchedKnownGlob := false
+		for k := range known {
+			if hasGlobMeta(k) {
+				if m, _ := filepath.Match(k, filepath.Base(filepath.FromSlash(norm))); m {
+					matchedKnownGlob = true
 					break
 				}
 			}
 		}
-		if isMatchedGlob {
+		if matchedKnownGlob {
 			continue
 		}
 
-		// Skip danger zone items
-		isDangerous := false
-		for _, d := range s.Config.DangerZone {
-			if cleanName == d {
-				isDangerous = true
+		if dangerous, _ := IsDangerZone(norm, s.Config.DangerZone); dangerous {
+			continue
+		}
+		if !IsWithinRoot(projectRoot, targetPath) {
+			continue
+		}
+
+		linfo, err := os.Lstat(targetPath)
+		if err != nil || !linfo.IsDir() {
+			continue
+		}
+		if hasDanger, _ := HasImmediateDangerContent(targetPath, CategoryIgnored, s.Config.DangerZone); hasDanger {
+			continue
+		}
+
+		size, modTime := calculateSizeAndModTime(ctx, targetPath, linfo)
+		if size <= 0 {
+			continue
+		}
+		out = append(out, Artifact{
+			Path:     targetPath,
+			RelPath:  norm,
+			Size:     size,
+			Tier:     TierIgnored,
+			Category: CategoryIgnored,
+			ModTime:  modTime,
+			RuleName: ".gitignore",
+		})
+	}
+	return out
+}
+
+func deduplicateNestedArtifacts(in []Artifact) []Artifact {
+	if len(in) <= 1 {
+		return in
+	}
+	sorted := append([]Artifact(nil), in...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return len(sorted[i].Path) < len(sorted[j].Path)
+	})
+	var kept []Artifact
+	for _, cand := range sorted {
+		nested := false
+		for _, k := range kept {
+			if cand.Path == k.Path || strings.HasPrefix(cand.Path, k.Path+string(filepath.Separator)) {
+				nested = true
 				break
 			}
 		}
-		if isDangerous {
+		if !nested {
+			kept = append(kept, cand)
+		}
+	}
+	return kept
+}
+
+func computeSourceModTime(projectRoot string, entries []os.DirEntry, targetRelSet map[string]bool) time.Time {
+	var newest time.Time
+	commonSourceDirs := map[string]bool{
+		"src": true, "lib": true, "app": true, "cmd": true, "internal": true,
+		"pkg": true, "packages": true, "pages": true, "components": true, "tests": true, "test": true,
+	}
+
+	for _, e := range entries {
+		name := e.Name()
+		lower := strings.ToLower(name)
+		if universalSkipDirs[name] || targetRelSet[lower] {
 			continue
 		}
+		if info, err := e.Info(); err == nil {
+			if !e.IsDir() && info.ModTime().After(newest) {
+				newest = info.ModTime()
+			}
+		}
+		if e.IsDir() && commonSourceDirs[lower] {
+			subEntries, err := os.ReadDir(filepath.Join(projectRoot, name))
+			if err != nil {
+				continue
+			}
+			for i, se := range subEntries {
+				if i >= 64 {
+					break
+				}
+				if info, err := se.Info(); err == nil && info.ModTime().After(newest) {
+					newest = info.ModTime()
+				}
+			}
+		}
+	}
+	return newest
+}
 
-		info, err := os.Stat(targetPath)
+func isWorkspaceRoot(dir string, entries []os.DirEntry) bool {
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		switch e.Name() {
+		case "pnpm-workspace.yaml", "go.work", "lerna.json":
+			return true
+		case "Cargo.toml":
+			if data, err := os.ReadFile(filepath.Join(dir, "Cargo.toml")); err == nil {
+				if strings.Contains(string(data), "[workspace]") {
+					return true
+				}
+			}
+		case "package.json":
+			if data, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {
+				if strings.Contains(string(data), `"workspaces"`) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func assignWorkspaces(projects []Project, workspaces []string) {
+	// Sort workspaces longest-first so nested workspaces bind to the closest parent.
+	sort.Slice(workspaces, func(i, j int) bool {
+		return len(workspaces[i]) > len(workspaces[j])
+	})
+	sep := string(filepath.Separator)
+	for i := range projects {
+		p := projects[i].Path
+		for _, ws := range workspaces {
+			if p != ws && strings.HasPrefix(p, ws+sep) {
+				projects[i].WorkspaceRoot = ws
+				break
+			}
+		}
+	}
+}
+
+func calculateSizeAndModTime(ctx context.Context, path string, info fs.FileInfo) (int64, time.Time) {
+	if !info.IsDir() {
+		return info.Size(), info.ModTime()
+	}
+
+	var size int64
+	var latest time.Time
+	_ = filepath.WalkDir(path, func(_ string, d fs.DirEntry, err error) error {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
-			continue
+			return nil
 		}
+		// Never follow symlinks inside artifact directories when sizing.
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		finfo, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		if !finfo.IsDir() {
+			size += finfo.Size()
+		}
+		if finfo.ModTime().After(latest) {
+			latest = finfo.ModTime()
+		}
+		return nil
+	})
+	if latest.IsZero() {
+		latest = info.ModTime()
+	}
+	return size, latest
+}
 
-		size, modTime := s.calculateSizeAndModTime(targetPath, info)
-		if size > 0 {
-			artifacts = append(artifacts, Artifact{
-				Path:    targetPath,
-				Size:    size,
-				Tier:    TierIgnored,
-				ModTime: modTime,
-			})
+// Explain inspects a single directory and describes why Kessler matched or skipped every candidate target.
+func (s *Scanner) Explain(ctx context.Context, dir string) (*ExplainResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.gitCache == nil {
+		s.gitCache = NewGitSafetyCache()
+	}
+
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	absDir = filepath.Clean(absDir)
+
+	res := &ExplainResult{
+		Path:    absDir,
+		GitRoot: s.gitCache.FindRepoRoot(absDir),
+	}
+
+	if _, err := os.Stat(filepath.Join(absDir, ".kesslerignore")); err == nil {
+		res.IgnoredByMarker = true
+		return res, nil
+	}
+
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		return nil, err
+	}
+	if isWorkspaceRoot(absDir, entries) {
+		res.WorkspaceRoot = absDir
+	}
+
+	matches := s.matchRules(absDir, entries)
+	trigSet := make(map[string]bool)
+	for _, m := range matches {
+		res.MatchedRules = append(res.MatchedRules, m.rule.Name)
+		for _, tr := range m.triggers {
+			if !trigSet[tr] {
+				trigSet[tr] = true
+				res.MatchedTriggers = append(res.MatchedTriggers, tr)
+			}
 		}
 	}
 
-	return artifacts
+	candidates := s.collectCandidates(matches, true)
+	for _, cand := range candidates {
+		t := cand.target
+		et := ExplainTarget{
+			Path:     t.Path,
+			Tier:     t.Tier,
+			Category: t.Category,
+			RuleName: cand.ruleName,
+		}
+		if dangerous, reason := IsDangerZone(t.Path, s.Config.DangerZone); dangerous {
+			et.Status = "danger-zone"
+			et.Reason = "matched danger_zone: " + reason
+			res.Targets = append(res.Targets, et)
+			continue
+		}
+
+		var paths []string
+		if hasGlobMeta(t.Path) {
+			paths, _ = filepath.Glob(filepath.Join(absDir, filepath.FromSlash(t.Path)))
+			if len(paths) == 0 {
+				et.Status = "missing"
+				res.Targets = append(res.Targets, et)
+				continue
+			}
+		} else {
+			paths = []string{filepath.Join(absDir, filepath.FromSlash(t.Path))}
+		}
+
+		for _, tp := range paths {
+			item := et
+			if rel, rerr := filepath.Rel(absDir, tp); rerr == nil {
+				item.Path = NormalizeTargetPath(rel)
+			}
+			linfo, lerr := os.Lstat(tp)
+			if lerr != nil {
+				item.Status = "missing"
+				res.Targets = append(res.Targets, item)
+				continue
+			}
+			if !IsWithinRoot(absDir, tp) {
+				item.Status = "symlink-escape"
+				item.Reason = "resolves outside project root"
+				res.Targets = append(res.Targets, item)
+				continue
+			}
+			if s.gitCache.IsTracked(ctx, absDir, tp) {
+				item.Status = "git-tracked"
+				item.Reason = "contains files tracked by git"
+				res.Targets = append(res.Targets, item)
+				continue
+			}
+			if linfo.IsDir() {
+				if hd, what := HasImmediateDangerContent(tp, t.Category, s.Config.DangerZone); hd {
+					item.Status = "danger-content"
+					item.Reason = "contains sensitive entry: " + what
+					res.Targets = append(res.Targets, item)
+					continue
+				}
+			}
+			size, _ := calculateSizeAndModTime(ctx, tp, linfo)
+			if size == 0 {
+				item.Status = "empty"
+			} else {
+				item.Status = "cleanable"
+				item.Size = size
+			}
+			res.Targets = append(res.Targets, item)
+		}
+	}
+
+	res.GitIgnoredDirs = s.gitCache.IgnoredDirsInProject(ctx, absDir)
+	return res, nil
 }
 
-// FilterOptions controls post-scan filtering for non-interactive mode.
-type FilterOptions struct {
-	IncludeDeep bool
-	ShowIgnored bool
-	MinSize     int64         // bytes, 0 = no filter
-	OlderThan   time.Duration // 0 = no filter
-}
-
-// FilterProjects applies tier, min-size, and older-than filters on scanned projects.
-// It recalculates TotalSize per project based on the active tier.
+// FilterProjects applies tier, category, ecosystem type, min-size, and staleness filters.
+// It never mutates the caller's slice elements.
 func FilterProjects(projects []Project, opts FilterOptions) []Project {
-	var filtered []Project
+	var catSet map[Category]bool
+	if len(opts.Categories) > 0 {
+		catSet = make(map[Category]bool, len(opts.Categories))
+		for _, c := range opts.Categories {
+			catSet[Category(strings.ToLower(string(c)))] = true
+		}
+	}
 
+	var filtered []Project
 	for _, p := range projects {
+		// Ecosystem type filter (matches any matched rule name on the project)
+		if len(opts.Types) > 0 && !projectMatchesType(p, opts.Types) {
+			continue
+		}
+
 		var activeSize int64
 		var activeArtifacts []Artifact
-
 		for _, a := range p.Artifacts {
 			if a.Tier == TierIgnored && !opts.ShowIgnored {
 				continue
@@ -609,31 +917,48 @@ func FilterProjects(projects []Project, opts FilterOptions) []Project {
 			if a.Tier == TierDeep && !opts.IncludeDeep {
 				continue
 			}
+			if a.Tier == TierDanger {
+				continue
+			}
+			if catSet != nil && !catSet[a.Category] {
+				continue
+			}
 			activeSize += a.Size
 			activeArtifacts = append(activeArtifacts, a)
 		}
-
-		// Skip projects with no matching artifacts
 		if activeSize == 0 {
 			continue
 		}
-
-		// Apply min-size filter
 		if opts.MinSize > 0 && activeSize < opts.MinSize {
 			continue
 		}
-
-		// Apply older-than filter (skip projects that are too recent)
-		if opts.OlderThan > 0 && !p.LastModTime.IsZero() {
-			if time.Since(p.LastModTime) < opts.OlderThan {
-				continue
-			}
+		if opts.OlderThan > 0 && !p.LastModTime.IsZero() && time.Since(p.LastModTime) < opts.OlderThan {
+			continue
 		}
 
-		p.TotalSize = activeSize
-		p.Artifacts = activeArtifacts
-		filtered = append(filtered, p)
+		np := p
+		np.TotalSize = activeSize
+		np.Artifacts = activeArtifacts
+		filtered = append(filtered, np)
 	}
-
 	return filtered
+}
+
+func projectMatchesType(p Project, filters []string) bool {
+	candidates := p.Types
+	if len(candidates) == 0 {
+		candidates = []string{p.Type}
+	}
+	for _, f := range filters {
+		fl := strings.ToLower(strings.TrimSpace(f))
+		if fl == "" {
+			continue
+		}
+		for _, c := range candidates {
+			if strings.Contains(strings.ToLower(c), fl) {
+				return true
+			}
+		}
+	}
+	return false
 }

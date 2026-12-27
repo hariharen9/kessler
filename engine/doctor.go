@@ -1,373 +1,470 @@
 package engine
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
+// ToolchainVersion describes one installed (and unused) runtime version with its measured size.
+type ToolchainVersion struct {
+	Name         string `json:"name"`
+	Path         string `json:"path"`
+	Size         int64  `json:"size"`
+	UninstallCmd string `json:"uninstallCmd"`
+}
+
+// Toolchain summarizes installed vs. used vs. unused versions for a runtime manager.
 type Toolchain struct {
-	Name        string
-	Installed   []string
-	InUse       []string
-	Unused      []string
-	Path        string
-	Description string
+	Name           string             `json:"name"`
+	Manager        string             `json:"manager"`
+	Description    string             `json:"description"`
+	Path           string             `json:"path"`
+	ActiveVersion  string             `json:"activeVersion,omitempty"`
+	Installed      []string           `json:"installed"`
+	InUse          []string           `json:"inUse,omitempty"`
+	Unused         []string           `json:"unused"`
+	UnusedVersions []ToolchainVersion `json:"unusedVersions"`
+	Reclaimable    int64              `json:"reclaimable"`
 }
 
-// GetUnusedToolchains scans the system for toolchains and identifies versions not used by scanned projects.
-func GetUnusedToolchains(projects []Project) []Toolchain {
-	var toolchains []Toolchain
-
-	// 1. Node.js (via nvm)
-	if node := getUnusedNode(projects); node != nil {
-		toolchains = append(toolchains, *node)
+// GetUnusedToolchains audits installed runtime versions across nvm, fnm, rustup, pyenv,
+// rbenv, SDKMAN, asdf, and mise, cross-referenced against the scanned projects, and computes
+// real disk sizes for every unused version concurrently.
+func GetUnusedToolchains(ctx context.Context, projects []Project) []Toolchain {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-
-	// 2. Rust (via rustup)
-	if rust := getUnusedRust(projects); rust != nil {
-		toolchains = append(toolchains, *rust)
-	}
-
-	// 3. Python (via pyenv)
-	if python := getUnusedPython(projects); python != nil {
-		toolchains = append(toolchains, *python)
-	}
-
-	// 4. Ruby (via rbenv)
-	if ruby := getUnusedRuby(projects); ruby != nil {
-		toolchains = append(toolchains, *ruby)
-	}
-
-	// 5. Java (via SDKMAN)
-	if java := getUnusedJava(projects); java != nil {
-		toolchains = append(toolchains, *java)
-	}
-
-	// 6. Universal (via asdf / mise)
-	if multi := getUnusedMulti(projects); multi != nil {
-		toolchains = append(toolchains, *multi)
-	}
-
-	return toolchains
-}
-
-func getUnusedJava(projects []Project) *Toolchain {
-	home, _ := os.UserHomeDir()
-	sdkPath := filepath.Join(home, ".sdkman", "candidates", "java")
-	
-	entries, err := os.ReadDir(sdkPath)
+	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil
 	}
-
-	var installed []string
-	for _, e := range entries {
-		if e.IsDir() && e.Name() != "current" {
-			installed = append(installed, e.Name())
-		}
-	}
-
-	if len(installed) == 0 {
-		return nil
-	}
-
-	inUseMap := make(map[string]bool)
-	for _, p := range projects {
-		if data, err := os.ReadFile(filepath.Join(p.Path, ".sdkmanrc")); err == nil {
-			content := string(data)
-			if strings.Contains(content, "java=") {
-				ver := strings.Split(strings.Split(content, "java=")[1], "\n")[0]
-				inUseMap[strings.TrimSpace(ver)] = true
-			}
-		}
-	}
-
-	var unused []string
-	for _, inst := range installed {
-		if !inUseMap[inst] {
-			// Skip active
-			if out, err := exec.Command("java", "-version").CombinedOutput(); err == nil {
-				if strings.Contains(string(out), inst) {
-					continue
-				}
-			}
-			unused = append(unused, inst)
-		}
-	}
-
-	return &Toolchain{
-		Name:        "Java",
-		Description: "Versions managed by SDKMAN",
-		Installed:   installed,
-		Unused:      unused,
-		Path:        sdkPath,
-	}
+	return auditToolchains(ctx, home, projects)
 }
 
-func getUnusedMulti(projects []Project) *Toolchain {
-	home, _ := os.UserHomeDir()
-	
-	// Try asdf first, then mise
-	multiPath := filepath.Join(home, ".asdf", "installs")
-	name := "asdf"
-	if _, err := os.Stat(filepath.Join(home, ".local", "share", "mise", "installs")); err == nil {
-		multiPath = filepath.Join(home, ".local", "share", "mise", "installs")
-		name = "mise"
+func auditToolchains(ctx context.Context, home string, projects []Project) []Toolchain {
+	var raw []Toolchain
+
+	if tc := auditNodeNVM(ctx, home, projects); tc != nil {
+		raw = append(raw, *tc)
+	}
+	if tc := auditNodeFNM(ctx, home, projects); tc != nil {
+		raw = append(raw, *tc)
+	}
+	if tc := auditRustup(ctx, home, projects); tc != nil {
+		raw = append(raw, *tc)
+	}
+	if tc := auditPyenv(ctx, home, projects); tc != nil {
+		raw = append(raw, *tc)
+	}
+	if tc := auditRbenv(ctx, home, projects); tc != nil {
+		raw = append(raw, *tc)
+	}
+	if tc := auditSDKMANJava(ctx, home, projects); tc != nil {
+		raw = append(raw, *tc)
+	}
+	if tc := auditMulti(home, projects); tc != nil {
+		raw = append(raw, *tc)
 	}
 
-	plugins, err := os.ReadDir(multiPath)
-	if err != nil {
-		return nil
+	// Calculate sizes for all unused versions concurrently (capped workers).
+	type sizeJob struct {
+		ti int
+		vi int
+		p  string
 	}
-
-	// For asdf/mise, we collect ALL unused versions across ALL plugins
-	inUseMap := make(map[string]bool)
-	for _, p := range projects {
-		if data, err := os.ReadFile(filepath.Join(p.Path, ".tool-versions")); err == nil {
-			lines := strings.Split(string(data), "\n")
-			for _, line := range lines {
-				parts := strings.Fields(line)
-				if len(parts) >= 2 {
-					// parts[0] is plugin, parts[1] is version
-					inUseMap[parts[0]+":"+parts[1]] = true
+	var jobs []sizeJob
+	for i := range raw {
+		for j := range raw[i].UnusedVersions {
+			jobs = append(jobs, sizeJob{ti: i, vi: j, p: raw[i].UnusedVersions[j].Path})
+		}
+	}
+	if len(jobs) > 0 {
+		ch := make(chan sizeJob, len(jobs))
+		for _, job := range jobs {
+			ch <- job
+		}
+		close(ch)
+		workers := 6
+		if workers > len(jobs) {
+			workers = len(jobs)
+		}
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for job := range ch {
+					if ctx.Err() != nil {
+						return
+					}
+					raw[job.ti].UnusedVersions[job.vi].Size = dirSizeCtx(ctx, job.p)
 				}
-			}
+			}()
 		}
+		wg.Wait()
 	}
 
-	var unused []string
-	for _, plugin := range plugins {
-		if !plugin.IsDir() {
-			continue
+	for i := range raw {
+		var total int64
+		for _, v := range raw[i].UnusedVersions {
+			total += v.Size
 		}
-		versions, _ := os.ReadDir(filepath.Join(multiPath, plugin.Name()))
-		for _, v := range versions {
-			if v.IsDir() {
-				if !inUseMap[plugin.Name()+":"+v.Name()] {
-					unused = append(unused, plugin.Name()+" "+v.Name())
-				}
-			}
-		}
+		raw[i].Reclaimable = total
+		sort.Slice(raw[i].UnusedVersions, func(a, b int) bool {
+			return raw[i].UnusedVersions[a].Size > raw[i].UnusedVersions[b].Size
+		})
 	}
 
-	if len(unused) == 0 {
-		return nil
-	}
-
-	return &Toolchain{
-		Name:        name,
-		Description: "Universal version manager",
-		Unused:      unused,
-		Path:        multiPath,
-	}
+	sort.Slice(raw, func(i, j int) bool {
+		return raw[i].Reclaimable > raw[j].Reclaimable
+	})
+	return raw
 }
 
-func getUnusedPython(projects []Project) *Toolchain {
-	home, _ := os.UserHomeDir()
-	pyenvPath := filepath.Join(home, ".pyenv", "versions")
-	
-	entries, err := os.ReadDir(pyenvPath)
-	if err != nil {
-		return nil
-	}
-
-	var installed []string
-	for _, e := range entries {
-		if e.IsDir() {
-			installed = append(installed, e.Name())
-		}
-	}
-
-	if len(installed) == 0 {
-		return nil
-	}
-
-	inUseMap := make(map[string]bool)
-	for _, p := range projects {
-		if data, err := os.ReadFile(filepath.Join(p.Path, ".python-version")); err == nil {
-			inUseMap[strings.TrimSpace(string(data))] = true
-		}
-	}
-
-	var unused []string
-	for _, inst := range installed {
-		if !inUseMap[inst] {
-			// Skip active
-			if out, err := exec.Command("python", "--version").Output(); err == nil {
-				if strings.Contains(string(out), inst) {
-					continue
-				}
-			}
-			unused = append(unused, inst)
-		}
-	}
-
-	return &Toolchain{
-		Name:        "Python",
-		Description: "Versions managed by pyenv",
-		Installed:   installed,
-		Unused:      unused,
-		Path:        pyenvPath,
-	}
-}
-
-func getUnusedRuby(projects []Project) *Toolchain {
-	home, _ := os.UserHomeDir()
-	rbenvPath := filepath.Join(home, ".rbenv", "versions")
-	
-	entries, err := os.ReadDir(rbenvPath)
-	if err != nil {
-		return nil
-	}
-
-	var installed []string
-	for _, e := range entries {
-		if e.IsDir() {
-			installed = append(installed, e.Name())
-		}
-	}
-
-	if len(installed) == 0 {
-		return nil
-	}
-
-	inUseMap := make(map[string]bool)
-	for _, p := range projects {
-		if data, err := os.ReadFile(filepath.Join(p.Path, ".ruby-version")); err == nil {
-			inUseMap[strings.TrimSpace(string(data))] = true
-		}
-	}
-
-	var unused []string
-	for _, inst := range installed {
-		if !inUseMap[inst] {
-			// Skip active
-			if out, err := exec.Command("ruby", "-v").Output(); err == nil {
-				if strings.Contains(string(out), inst) {
-					continue
-				}
-			}
-			unused = append(unused, inst)
-		}
-	}
-
-	return &Toolchain{
-		Name:        "Ruby",
-		Description: "Versions managed by rbenv",
-		Installed:   installed,
-		Unused:      unused,
-		Path:        rbenvPath,
-	}
-}
-
-func getUnusedNode(projects []Project) *Toolchain {
-	home, _ := os.UserHomeDir()
+func auditNodeNVM(ctx context.Context, home string, projects []Project) *Toolchain {
 	nvmPath := filepath.Join(home, ".nvm", "versions", "node")
-	if runtime.GOOS == "windows" {
-		nvmPath = filepath.Join(os.Getenv("APPDATA"), "nvm")
-	}
-
-	entries, err := os.ReadDir(nvmPath)
-	if err != nil {
-		return nil
-	}
-
-	var installed []string
-	for _, e := range entries {
-		if e.IsDir() {
-			installed = append(installed, e.Name())
+	if v := os.Getenv("NVM_HOME"); v != "" {
+		nvmPath = v
+	} else if runtime.GOOS == "windows" {
+		if appdata := os.Getenv("APPDATA"); appdata != "" {
+			nvmPath = filepath.Join(appdata, "nvm")
 		}
 	}
 
+	installed := listSubdirs(nvmPath, nil)
 	if len(installed) == 0 {
 		return nil
 	}
 
-	// Find versions in use
-	inUseMap := make(map[string]bool)
-	for _, p := range projects {
-		if data, err := os.ReadFile(filepath.Join(p.Path, ".nvmrc")); err == nil {
-			ver := strings.TrimSpace(string(data))
-			inUseMap[ver] = true
-			if !strings.HasPrefix(ver, "v") {
-				inUseMap["v"+ver] = true
-			} else {
-				inUseMap[strings.TrimPrefix(ver, "v")] = true
-			}
-		}
-	}
+	pins := collectFilePins(projects, ".nvmrc", ".node-version")
+	active := commandOutput(ctx, "node", "-v")
 
-	var unused []string
-	for _, inst := range installed {
-		if !inUseMap[inst] {
-			if out, err := exec.Command("node", "-v").Output(); err == nil {
-				if strings.TrimSpace(string(out)) == inst {
-					continue
-				}
-			}
-			unused = append(unused, inst)
-		}
-	}
-
-	return &Toolchain{
-		Name:        "Node.js",
-		Description: "Versions managed by nvm",
-		Installed:   installed,
-		Unused:      unused,
-		Path:        nvmPath,
-	}
+	return buildToolchain("Node.js", "nvm", "Node.js versions managed by nvm", nvmPath, active, installed, pins, nodeVersionMatches, func(ver string) string {
+		return fmt.Sprintf("nvm uninstall %s", ver)
+	})
 }
 
-func getUnusedRust(projects []Project) *Toolchain {
-	home, _ := os.UserHomeDir()
-	rustupPath := filepath.Join(home, ".rustup", "toolchains")
-	
-	entries, err := os.ReadDir(rustupPath)
-	if err != nil {
-		return nil
-	}
-
-	var installed []string
-	for _, e := range entries {
-		if e.IsDir() {
-			installed = append(installed, e.Name())
+func auditNodeFNM(ctx context.Context, home string, projects []Project) *Toolchain {
+	fnmDir := envOr("FNM_DIR", filepath.Join(home, ".local", "share", "fnm"))
+	if runtime.GOOS == "darwin" && os.Getenv("FNM_DIR") == "" {
+		if _, err := os.Stat(filepath.Join(home, "Library", "Application Support", "fnm", "node-versions")); err == nil {
+			fnmDir = filepath.Join(home, "Library", "Application Support", "fnm")
+		}
+	} else if runtime.GOOS == "windows" && os.Getenv("FNM_DIR") == "" {
+		if appdata := os.Getenv("APPDATA"); appdata != "" {
+			fnmDir = filepath.Join(appdata, "fnm")
 		}
 	}
-
+	versionsDir := filepath.Join(fnmDir, "node-versions")
+	installed := listSubdirs(versionsDir, func(name string) bool { return name != "aliases" })
 	if len(installed) == 0 {
 		return nil
 	}
 
-	inUseMap := make(map[string]bool)
+	pins := collectFilePins(projects, ".nvmrc", ".node-version")
+	active := commandOutput(ctx, "node", "-v")
+	return buildToolchain("Node.js", "fnm", "Node.js versions managed by fnm", versionsDir, active, installed, pins, nodeVersionMatches, func(ver string) string {
+		return fmt.Sprintf("fnm uninstall %s", ver)
+	})
+}
+
+func auditRustup(ctx context.Context, home string, projects []Project) *Toolchain {
+	rustupHome := envOr("RUSTUP_HOME", filepath.Join(home, ".rustup"))
+	tcPath := filepath.Join(rustupHome, "toolchains")
+	installed := listSubdirs(tcPath, nil)
+	if len(installed) == 0 {
+		return nil
+	}
+
+	var pins []string
 	for _, p := range projects {
 		if data, err := os.ReadFile(filepath.Join(p.Path, "rust-toolchain")); err == nil {
-			inUseMap[strings.TrimSpace(string(data))] = true
+			if v := strings.TrimSpace(string(data)); v != "" {
+				pins = append(pins, v)
+			}
 		}
 		if data, err := os.ReadFile(filepath.Join(p.Path, "rust-toolchain.toml")); err == nil {
-			inUseMap[strings.TrimSpace(string(data))] = true
+			if ch := parseRustToolchainChannel(string(data)); ch != "" {
+				pins = append(pins, ch)
+			}
 		}
 	}
+	active := commandOutput(ctx, "rustup", "show", "active-toolchain")
+	if active == "" {
+		active = commandOutput(ctx, "rustc", "--version")
+	}
+	matcher := func(installedVer, pin string) bool {
+		return installedVer == pin || strings.HasPrefix(installedVer, pin+"-") || strings.Contains(installedVer, pin)
+	}
+	return buildToolchain("Rust", "rustup", "Toolchains managed by rustup", tcPath, active, installed, pins, matcher, func(ver string) string {
+		return fmt.Sprintf("rustup toolchain uninstall %s", ver)
+	})
+}
 
-	var unused []string
-	for _, inst := range installed {
-		if !inUseMap[inst] {
-			if out, err := exec.Command("rustc", "--version").Output(); err == nil {
-				if strings.Contains(string(out), inst) {
-					continue
+func auditPyenv(ctx context.Context, home string, projects []Project) *Toolchain {
+	pyenvRoot := envOr("PYENV_ROOT", filepath.Join(home, ".pyenv"))
+	versionsDir := filepath.Join(pyenvRoot, "versions")
+	installed := listSubdirs(versionsDir, nil)
+	if len(installed) == 0 {
+		return nil
+	}
+	pins := collectFilePins(projects, ".python-version")
+	active := commandOutput(ctx, "python", "--version")
+	if active == "" {
+		active = commandOutput(ctx, "python3", "--version")
+	}
+	matcher := func(inst, pin string) bool {
+		return inst == pin || strings.HasPrefix(inst, pin+".") || strings.Contains(pin, inst)
+	}
+	return buildToolchain("Python", "pyenv", "Python versions managed by pyenv", versionsDir, active, installed, pins, matcher, func(ver string) string {
+		return fmt.Sprintf("pyenv uninstall -f %s", ver)
+	})
+}
+
+func auditRbenv(ctx context.Context, home string, projects []Project) *Toolchain {
+	rbenvRoot := envOr("RBENV_ROOT", filepath.Join(home, ".rbenv"))
+	versionsDir := filepath.Join(rbenvRoot, "versions")
+	installed := listSubdirs(versionsDir, nil)
+	if len(installed) == 0 {
+		return nil
+	}
+	pins := collectFilePins(projects, ".ruby-version")
+	active := commandOutput(ctx, "ruby", "-v")
+	matcher := func(inst, pin string) bool {
+		cleanPin := strings.TrimPrefix(pin, "ruby-")
+		return inst == cleanPin || strings.HasPrefix(inst, cleanPin+".") || strings.HasPrefix(inst, cleanPin+"-")
+	}
+	return buildToolchain("Ruby", "rbenv", "Ruby versions managed by rbenv", versionsDir, active, installed, pins, matcher, func(ver string) string {
+		return fmt.Sprintf("rbenv uninstall -f %s", ver)
+	})
+}
+
+func auditSDKMANJava(ctx context.Context, home string, projects []Project) *Toolchain {
+	sdkDir := filepath.Join(envOr("SDKMAN_DIR", filepath.Join(home, ".sdkman")), "candidates", "java")
+	installed := listSubdirs(sdkDir, func(name string) bool { return name != "current" })
+	if len(installed) == 0 {
+		return nil
+	}
+	var pins []string
+	for _, p := range projects {
+		if data, err := os.ReadFile(filepath.Join(p.Path, ".sdkmanrc")); err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, "java=") {
+					pins = append(pins, strings.TrimSpace(strings.TrimPrefix(line, "java=")))
 				}
 			}
-			unused = append(unused, inst)
+		}
+	}
+	active := commandOutput(ctx, "java", "-version")
+	matcher := func(inst, pin string) bool { return inst == pin || strings.HasPrefix(inst, pin) }
+	return buildToolchain("Java", "sdkman", "Java SDKs managed by SDKMAN", sdkDir, active, installed, pins, matcher, func(ver string) string {
+		return fmt.Sprintf("sdk uninstall java %s", ver)
+	})
+}
+
+func auditMulti(home string, projects []Project) *Toolchain {
+	manager := "asdf"
+	installsPath := filepath.Join(home, ".asdf", "installs")
+	misePath := filepath.Join(home, ".local", "share", "mise", "installs")
+	if _, err := os.Stat(misePath); err == nil {
+		manager = "mise"
+		installsPath = misePath
+	}
+
+	plugins := listSubdirs(installsPath, nil)
+	if len(plugins) == 0 {
+		return nil
+	}
+
+	inUse := make(map[string]bool)
+	for _, p := range projects {
+		if data, err := os.ReadFile(filepath.Join(p.Path, ".tool-versions")); err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" || strings.HasPrefix(line, "#") {
+					continue
+				}
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					inUse[fields[0]+":"+fields[1]] = true
+				}
+			}
 		}
 	}
 
-	return &Toolchain{
-		Name:        "Rust",
-		Description: "Toolchains managed by rustup",
-		Installed:   installed,
-		Unused:      unused,
-		Path:        rustupPath,
+	tc := &Toolchain{
+		Name:        manager,
+		Manager:     manager,
+		Description: fmt.Sprintf("Runtimes managed by %s", manager),
+		Path:        installsPath,
 	}
+
+	for _, plugin := range plugins {
+		verDir := filepath.Join(installsPath, plugin)
+		versions := listSubdirs(verDir, nil)
+		for _, v := range versions {
+			label := plugin + " " + v
+			tc.Installed = append(tc.Installed, label)
+			if inUse[plugin+":"+v] {
+				tc.InUse = append(tc.InUse, label)
+				continue
+			}
+			tc.Unused = append(tc.Unused, label)
+			cmd := fmt.Sprintf("asdf uninstall %s %s", plugin, v)
+			if manager == "mise" {
+				cmd = fmt.Sprintf("mise uninstall %s@%s", plugin, v)
+			}
+			tc.UnusedVersions = append(tc.UnusedVersions, ToolchainVersion{
+				Name:         label,
+				Path:         filepath.Join(verDir, v),
+				UninstallCmd: cmd,
+			})
+		}
+	}
+	if len(tc.Installed) == 0 || len(tc.Unused) == 0 {
+		return nil
+	}
+	return tc
+}
+
+func buildToolchain(
+	name, manager, desc, basePath, active string,
+	installed, pins []string,
+	matcher func(installed, pin string) bool,
+	uninstallCmd func(ver string) string,
+) *Toolchain {
+	tc := &Toolchain{
+		Name:          name,
+		Manager:       manager,
+		Description:   desc,
+		Path:          basePath,
+		ActiveVersion: strings.TrimSpace(active),
+		Installed:     installed,
+	}
+
+	for _, inst := range installed {
+		used := false
+		for _, pin := range pins {
+			if matcher(inst, pin) {
+				used = true
+				break
+			}
+		}
+		if !used && active != "" && matcher(inst, normalizeActive(active)) {
+			used = true
+		}
+		if !used && active != "" && strings.Contains(active, strings.TrimPrefix(inst, "v")) {
+			used = true
+		}
+		if used {
+			tc.InUse = append(tc.InUse, inst)
+			continue
+		}
+		tc.Unused = append(tc.Unused, inst)
+		tc.UnusedVersions = append(tc.UnusedVersions, ToolchainVersion{
+			Name:         inst,
+			Path:         filepath.Join(basePath, inst),
+			UninstallCmd: uninstallCmd(inst),
+		})
+	}
+	if len(tc.Unused) == 0 {
+		return nil
+	}
+	return tc
+}
+
+func nodeVersionMatches(installed, pin string) bool {
+	inst := strings.TrimPrefix(strings.TrimSpace(installed), "v")
+	p := strings.TrimPrefix(strings.TrimSpace(pin), "v")
+	if p == "" || strings.HasPrefix(p, "lts") {
+		return false
+	}
+	if inst == p {
+		return true
+	}
+	// Fuzzy major/minor match: "18" or "18.20" matches "18.20.4"
+	return strings.HasPrefix(inst, p+".")
+}
+
+func parseRustToolchainChannel(content string) string {
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "channel") {
+			parts := strings.SplitN(trimmed, "=", 2)
+			if len(parts) == 2 {
+				val := strings.TrimSpace(parts[1])
+				val = strings.Trim(val, `"'`)
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeActive(active string) string {
+	firstLine := strings.Split(strings.TrimSpace(active), "\n")[0]
+	fields := strings.Fields(firstLine)
+	if len(fields) == 0 {
+		return firstLine
+	}
+	return fields[0]
+}
+
+func collectFilePins(projects []Project, filenames ...string) []string {
+	var pins []string
+	for _, p := range projects {
+		for _, fn := range filenames {
+			if data, err := os.ReadFile(filepath.Join(p.Path, fn)); err == nil {
+				for _, line := range strings.Split(string(data), "\n") {
+					line = strings.TrimSpace(line)
+					if line != "" && !strings.HasPrefix(line, "#") {
+						pins = append(pins, line)
+						break
+					}
+				}
+			}
+		}
+	}
+	return pins
+}
+
+func listSubdirs(dir string, keep func(name string) bool) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if keep != nil && !keep(e.Name()) {
+			continue
+		}
+		out = append(out, e.Name())
+	}
+	sort.Strings(out)
+	return out
+}
+
+func commandOutput(parent context.Context, name string, args ...string) string {
+	if !cmdExists(name) {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }

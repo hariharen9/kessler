@@ -1,48 +1,106 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
+	"os/signal"
+	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/hariharen9/kessler/engine"
+	"github.com/hariharen9/kessler/internal/config"
+	"github.com/hariharen9/kessler/internal/platform"
 	"github.com/hariharen9/kessler/internal/tui"
 	"github.com/spf13/cobra"
 )
 
-// RulesData is set by main.go from the embedded rules.yaml.
-var RulesData []byte
+var (
+	// RulesData is embedded from assets/default-rules.yaml by main.go.
+	RulesData []byte
+	// CommunityRulesData is loaded from community-rules.yaml if present.
+	CommunityRulesData []byte
+	// UserRulesData is loaded from user rules.yaml if present.
+	UserRulesData []byte
+	// Version and Commit are injected via GoReleaser ldflags.
+	Version = "dev"
+	Commit  = "none"
 
-// CommunityRulesData is loaded from ~/.config/kessler/community-rules.yaml if it exists.
-var CommunityRulesData []byte
+	userConfig           config.UserConfig
+	configPathFlag       string
+	themeFlag            string
+	deep                 bool
+	excludes             []string
+	includeGlobalTargets bool
+)
 
-// UserRulesData is loaded from ~/.config/kessler/rules.yaml if it exists.
-var UserRulesData []byte
+// ExitCodeError lets subcommands return explicit non-zero exit codes (e.g. 2 for blocked/partial).
+type ExitCodeError struct {
+	Code int
+	Msg  string
+}
 
-var deep bool
-var excludes []string
+func (e ExitCodeError) Error() string { return e.Msg }
 
 var rootCmd = &cobra.Command{
-	Use:   "kessler [paths...]",
-	Short: "🛰️ Kessler — Clear the orbital debris from your filesystem",
-	Long: `Kessler is an intelligent, blazingly fast CLI tool that finds and safely
-sweeps away runtime artifacts and build caches (node_modules, __pycache__,
-target/, etc.) without ever touching your source code.
+	Use:           "kessler [paths...]",
+	Short:         "🛰️ Kessler — Clear the orbital debris from your filesystem",
+	SilenceUsage:  true,
+	SilenceErrors: true,
+	Long: `Kessler is a fast, safety-first CLI and TUI that finds and safely sweeps away
+runtime artifacts, build caches, global package caches, and unused toolchains
+without ever touching your source code.
 
 Run without a subcommand to launch the interactive TUI dashboard.
-Custom rules can be added at ~/.config/kessler/rules.yaml`,
+Custom config and rules live in ` + platform.ConfigDir(),
 	Args: cobra.ArbitraryArgs,
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
-		loadCommunityRules()
-		loadUserRules()
-	},
-	RunE: func(cmd *cobra.Command, args []string) error {
-		scanPaths := []string{"."}
-		if len(args) > 0 {
-			scanPaths = args
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		cfg, _, err := config.Load(configPathFlag)
+		if err != nil {
+			return fmt.Errorf("failed to load config: %w", err)
+		}
+		userConfig = cfg
+
+		if !cmd.Flags().Changed("deep") && cfg.Deep {
+			deep = cfg.Deep
+		}
+		if !cmd.Flags().Changed("include-global-targets") && cfg.IncludeGlobalTargets {
+			includeGlobalTargets = cfg.IncludeGlobalTargets
+		}
+		if len(cfg.Excludes) > 0 {
+			excludes = append(append([]string(nil), cfg.Excludes...), excludes...)
+		}
+		if themeFlag != "" {
+			userConfig.Theme = themeFlag
 		}
 
-		p := tea.NewProgram(tui.InitialModel(scanPaths, deep, RulesData, CommunityRulesData, UserRulesData, excludes), tea.WithAltScreen())
+		loadCommunityRules()
+		loadUserRules()
+		return nil
+	},
+	RunE: func(cmd *cobra.Command, args []string) error {
+		scanPaths := resolveScanPaths(args)
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		model := tui.InitialModel(tui.Options{
+			ScanPaths:            scanPaths,
+			IncludeDeep:          deep,
+			ShowIgnored:          userConfig.ShowIgnored,
+			IncludeGlobalTargets: includeGlobalTargets,
+			StaleDays:            userConfig.StaleDays,
+			Editor:               userConfig.Editor,
+			Theme:                userConfig.Theme,
+			RulesData:            RulesData,
+			CommunityRulesData:   CommunityRulesData,
+			UserRulesData:        UserRulesData,
+			Exclusions:           excludes,
+			ParentCtx:            ctx,
+		})
+
+		p := tea.NewProgram(model, tea.WithAltScreen())
 		if _, err := p.Run(); err != nil {
 			return fmt.Errorf("TUI error: %w", err)
 		}
@@ -51,42 +109,54 @@ Custom rules can be added at ~/.config/kessler/rules.yaml`,
 }
 
 func init() {
-	rootCmd.PersistentFlags().BoolVarP(&deep, "deep", "d", false, "Include deep-tier artifacts (builds, binaries)")
-	rootCmd.PersistentFlags().StringSliceVarP(&excludes, "exclude", "e", []string{}, "Exclude paths matching these patterns (can be used multiple times)")
+	rootCmd.PersistentFlags().BoolVarP(&deep, "deep", "d", false, "Include deep-tier artifacts (builds, binaries, IDE dirs)")
+	rootCmd.PersistentFlags().StringSliceVarP(&excludes, "exclude", "e", []string{}, "Exclude paths matching these patterns (repeatable)")
+	rootCmd.PersistentFlags().BoolVar(&includeGlobalTargets, "include-global-targets", false, "Also detect OS/editor junk (.DS_Store, Thumbs.db, .vscode, .idea)")
+	rootCmd.PersistentFlags().StringVar(&configPathFlag, "config", "", "Path to custom config.yaml")
+	rootCmd.PersistentFlags().StringVar(&themeFlag, "theme", "", "TUI color theme (nebula, nord, dracula, catppuccin, tokyo)")
+}
+
+func resolveScanPaths(args []string) []string {
+	if len(args) > 0 {
+		return args
+	}
+	if len(userConfig.DefaultPaths) > 0 {
+		return userConfig.DefaultPaths
+	}
+	return []string{"."}
 }
 
 func loadUserRules() {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return
+	if data, _, err := platform.ReadConfigFile("rules.yaml"); err == nil {
+		UserRulesData = data
 	}
-
-	configPath := filepath.Join(home, ".config", "kessler", "rules.yaml")
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return // File doesn't exist or unreadable — that's fine
-	}
-
-	UserRulesData = data
 }
 
 func loadCommunityRules() {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return
+	if data, _, err := platform.ReadConfigFile("community-rules.yaml"); err == nil {
+		CommunityRulesData = data
 	}
-
-	configPath := filepath.Join(home, ".config", "kessler", "community-rules.yaml")
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return
-	}
-
-	CommunityRulesData = data
 }
 
+func signalContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
+func newScanner() (*engine.Scanner, error) {
+	return engine.NewScannerMerged(RulesData, CommunityRulesData, UserRulesData, excludes)
+}
+
+// Execute runs the root Cobra command and handles custom exit codes cleanly.
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
+		var exitErr ExitCodeError
+		if errors.As(err, &exitErr) {
+			if exitErr.Msg != "" {
+				fmt.Fprintln(os.Stderr, "Error:", exitErr.Msg)
+			}
+			os.Exit(exitErr.Code)
+		}
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 }

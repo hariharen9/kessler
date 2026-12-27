@@ -1,97 +1,195 @@
-# 🛰️ Kessler Rules Engine Configuration
+# 🛰️ Kessler Rules Engine Configuration (Schema v2)
 #
 # This file dictates what is safe to delete, what requires a deep clean,
-# and what is an absolute "Danger Zone" that should never be touched.
+# and what is an absolute "Danger Zone" that must never be touched.
 #
 # Tiers:
-# - safe:   100% regeneratable caches and package folders (Default clean)
-# - deep:   Compiled binaries, final outputs, and heavy regeneratable state (--deep flag required)
-# - danger: HARD BLOCK. Never delete these, even if user asks.
+# - safe:   100% regeneratable caches, deps, and temp folders (Default clean)
+# - deep:   Compiled binaries, final outputs, IDE dirs, heavy artifacts (--deep required)
+# - danger: HARD BLOCK. Never delete these, even if a rule asks.
+#
+# Categories (optional, inferred automatically for legacy v1 user rules):
+# - cache:  Fast local caches / incremental tool state (offline regeneratable)
+# - deps:   Downloaded packages / virtualenvs (may require network to restore)
+# - build:  Compiled outputs / bundles / test reports
+# - temp:   OS junk / crash dumps / ephemeral files
+
+schema_version: 2
 
 rules:
   # ---------------------------------------------------------
   # JAVASCRIPT / TYPESCRIPT (Node, Deno, Bun)
   # ---------------------------------------------------------
   - name: "Node.js / JS Ecosystem"
-    triggers: ["package.json", "deno.json", "bunfig.toml"]
+    triggers: ["package.json", "deno.json", "deno.jsonc", "bunfig.toml"]
     targets:
-      # Safe to Nuke
       - path: "node_modules"
         tier: "safe"
+        category: "deps"
       - path: "bower_components"
         tier: "safe"
+        category: "deps"
       - path: ".yarn/cache"
         tier: "safe"
+        category: "cache"
       - path: ".pnp.cjs"
         tier: "safe"
+        category: "cache"
       - path: ".next"
         tier: "safe"
+        category: "cache"
       - path: ".nuxt"
         tier: "safe"
+        category: "cache"
       - path: ".svelte-kit"
         tier: "safe"
+        category: "cache"
       - path: ".turbo"
         tier: "safe"
+        category: "cache"
       - path: ".parcel-cache"
         tier: "safe"
+        category: "cache"
+      - path: ".vite"
+        tier: "safe"
+        category: "cache"
       - path: ".angular/cache"
         tier: "safe"
+        category: "cache"
       - path: ".eslintcache"
         tier: "safe"
+        category: "cache"
+      - path: ".stylelintcache"
+        tier: "safe"
+        category: "cache"
+      - path: ".swc"
+        tier: "safe"
+        category: "cache"
       - path: "tsconfig.tsbuildinfo"
         tier: "safe"
+        category: "cache"
       - path: "coverage"
         tier: "safe"
+        category: "build"
       - path: ".nyc_output"
         tier: "safe"
-      
-      # Deep Clean (Builds)
+        category: "build"
+      - path: "storybook-static"
+        tier: "deep"
+        category: "build"
+      - path: "playwright-report"
+        tier: "safe"
+        category: "build"
+      - path: "test-results"
+        tier: "safe"
+        category: "build"
       - path: "dist"
         tier: "deep"
+        category: "build"
       - path: "build"
         tier: "deep"
+        category: "build"
       - path: "out"
         tier: "deep"
+        category: "build"
+
+  # ---------------------------------------------------------
+  # ASTRO / DOCUSAURUS / NX (Multi-match alongside package.json!)
+  # ---------------------------------------------------------
+  - name: "Astro"
+    triggers: ["astro.config.mjs", "astro.config.ts", "astro.config.js", "astro.config.cjs"]
+    targets:
+      - path: ".astro"
+        tier: "safe"
+        category: "cache"
+
+  - name: "Docusaurus"
+    triggers: ["docusaurus.config.js", "docusaurus.config.ts", "docusaurus.config.mjs"]
+    targets:
+      - path: ".docusaurus"
+        tier: "safe"
+        category: "cache"
+
+  - name: "Nx"
+    triggers: ["nx.json"]
+    targets:
+      - path: ".nx/cache"
+        tier: "safe"
+        category: "cache"
+      - path: ".nx/workspace-data"
+        tier: "safe"
+        category: "cache"
+
+  - name: "Remix / React Router"
+    triggers: ["remix.config.js", "remix.config.ts", "react-router.config.ts"]
+    targets:
+      - path: ".cache"
+        tier: "safe"
+        category: "cache"
+      - path: ".react-router"
+        tier: "safe"
+        category: "cache"
 
   # ---------------------------------------------------------
   # PYTHON
   # ---------------------------------------------------------
   - name: "Python"
-    triggers: ["requirements.txt", "pyproject.toml", "setup.py", "Pipfile", "uv.lock"]
+    triggers: ["requirements.txt", "pyproject.toml", "setup.py", "Pipfile", "uv.lock", "poetry.lock"]
     targets:
-      # Safe to Nuke
       - path: "__pycache__"
         tier: "safe"
+        category: "cache"
       - path: "venv"
         tier: "safe"
+        category: "deps"
       - path: ".venv"
         tier: "safe"
+        category: "deps"
       - path: "env"
-        tier: "safe"
+        tier: "deep"
+        category: "deps"
       - path: ".pytest_cache"
         tier: "safe"
+        category: "cache"
       - path: ".ruff_cache"
         tier: "safe"
+        category: "cache"
       - path: ".mypy_cache"
         tier: "safe"
+        category: "cache"
+      - path: ".tox"
+        tier: "safe"
+        category: "cache"
+      - path: ".nox"
+        tier: "safe"
+        category: "cache"
       - path: ".coverage"
         tier: "safe"
+        category: "build"
       - path: "htmlcov"
         tier: "safe"
-      
-      # Deep Clean (Data Science / Builds)
+        category: "build"
+      - path: "*.egg-info"
+        tier: "safe"
+        category: "build"
       - path: "build"
         tier: "deep"
+        category: "build"
       - path: "dist"
         tier: "deep"
+        category: "build"
       - path: ".ipynb_checkpoints"
         tier: "deep"
+        category: "cache"
       - path: "wandb"
         tier: "deep"
+        category: "build"
       - path: "mlruns"
         tier: "deep"
+        category: "build"
       - path: "tensorboard"
         tier: "deep"
+        category: "build"
 
   # ---------------------------------------------------------
   # RUST
@@ -101,6 +199,7 @@ rules:
     targets:
       - path: "target"
         tier: "safe"
+        category: "build"
 
   # ---------------------------------------------------------
   # GOLANG
@@ -110,24 +209,34 @@ rules:
     targets:
       - path: "vendor"
         tier: "safe"
+        category: "deps"
       - path: "bin"
         tier: "deep"
+        category: "build"
       - path: "dist"
         tier: "deep"
+        category: "build"
       - path: "build"
         tier: "deep"
+        category: "build"
       - path: "*.test"
         tier: "deep"
+        category: "build"
       - path: "coverage.out"
         tier: "safe"
+        category: "build"
       - path: "coverage.txt"
         tier: "safe"
+        category: "build"
       - path: "cover.out"
         tier: "safe"
+        category: "build"
       - path: "c.out"
         tier: "safe"
+        category: "build"
       - path: ".gocache"
         tier: "safe"
+        category: "cache"
 
   # ---------------------------------------------------------
   # JAVA / JVM
@@ -137,10 +246,29 @@ rules:
     targets:
       - path: "target"
         tier: "safe"
+        category: "build"
       - path: "build"
         tier: "safe"
+        category: "build"
       - path: ".gradle"
         tier: "safe"
+        category: "cache"
+
+  # ---------------------------------------------------------
+  # ANDROID (Multi-match alongside Java / JVM!)
+  # ---------------------------------------------------------
+  - name: "Android"
+    triggers: ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"]
+    targets:
+      - path: ".gradle"
+        tier: "safe"
+        category: "cache"
+      - path: "build"
+        tier: "safe"
+        category: "build"
+      - path: ".cxx"
+        tier: "safe"
+        category: "build"
 
   # ---------------------------------------------------------
   # PHP
@@ -150,6 +278,7 @@ rules:
     targets:
       - path: "vendor"
         tier: "safe"
+        category: "deps"
 
   # ---------------------------------------------------------
   # RUBY
@@ -159,21 +288,26 @@ rules:
     targets:
       - path: "vendor/bundle"
         tier: "safe"
+        category: "deps"
       - path: ".bundle"
         tier: "safe"
+        category: "cache"
 
   # ---------------------------------------------------------
   # C# / .NET
   # ---------------------------------------------------------
   - name: ".NET / C#"
-    triggers: ["*.csproj", "*.sln"]
+    triggers: ["*.csproj", "*.fsproj", "*.vbproj", "*.sln", "*.slnx"]
     targets:
       - path: "bin"
         tier: "deep"
+        category: "build"
       - path: "obj"
         tier: "safe"
+        category: "build"
       - path: "packages"
         tier: "safe"
+        category: "deps"
 
   # ---------------------------------------------------------
   # ELIXIR
@@ -183,35 +317,63 @@ rules:
     targets:
       - path: "deps"
         tier: "safe"
+        category: "deps"
       - path: "_build"
         tier: "safe"
+        category: "build"
       - path: ".elixir_ls"
         tier: "safe"
+        category: "cache"
+
+  # ---------------------------------------------------------
+  # CLOJURE
+  # ---------------------------------------------------------
+  - name: "Clojure"
+    triggers: ["project.clj", "deps.edn"]
+    targets:
+      - path: "target"
+        tier: "safe"
+        category: "build"
+      - path: ".cpcache"
+        tier: "safe"
+        category: "cache"
+      - path: ".shadow-cljs"
+        tier: "safe"
+        category: "cache"
 
   # ---------------------------------------------------------
   # INFRASTRUCTURE AS CODE (IaC) & CLOUD
   # ---------------------------------------------------------
   - name: "Cloud / IaC"
-    triggers: ["*.tf", "cdk.json", "serverless.yml", "amplify", "supabase", "wrangler.toml"]
+    triggers: ["*.tf", "*.tofu", "cdk.json", "serverless.yml", "serverless.ts", "wrangler.toml", "wrangler.jsonc", "supabase/config.toml", "amplify.yml"]
     targets:
       - path: ".terraform"
         tier: "safe"
+        category: "cache"
       - path: "cdk.out"
         tier: "safe"
+        category: "build"
       - path: ".serverless"
         tier: "safe"
+        category: "build"
       - path: ".aws-sam"
         tier: "safe"
+        category: "build"
       - path: ".amplify"
         tier: "safe"
+        category: "cache"
       - path: ".wrangler"
         tier: "safe"
+        category: "cache"
       - path: "supabase/.temp"
         tier: "safe"
+        category: "temp"
       - path: ".sst"
         tier: "safe"
+        category: "cache"
       - path: ".open-next"
         tier: "safe"
+        category: "build"
 
   # ---------------------------------------------------------
   # SWIFT / iOS
@@ -221,64 +383,87 @@ rules:
     targets:
       - path: ".build"
         tier: "safe"
+        category: "build"
       - path: "DerivedData"
         tier: "deep"
+        category: "build"
       - path: "build"
         tier: "safe"
+        category: "build"
       - path: "Pods"
         tier: "safe"
+        category: "deps"
 
   # ---------------------------------------------------------
-  # UNREAL ENGINE
+  # UNREAL ENGINE / UNITY / GODOT
   # ---------------------------------------------------------
   - name: "Unreal Engine"
     triggers: ["*.uproject"]
     targets:
       - path: "Binaries"
         tier: "deep"
+        category: "build"
       - path: "Build"
         tier: "deep"
+        category: "build"
       - path: "Intermediate"
         tier: "safe"
+        category: "cache"
       - path: "Saved"
-        tier: "safe"
+        tier: "deep"
+        category: "temp"
       - path: "DerivedDataCache"
         tier: "safe"
+        category: "cache"
 
-  # ---------------------------------------------------------
-  # GODOT
-  # ---------------------------------------------------------
+  - name: "Unity"
+    triggers: ["ProjectSettings/ProjectVersion.txt"]
+    targets:
+      - path: "Library"
+        tier: "safe"
+        category: "cache"
+      - path: "Temp"
+        tier: "safe"
+        category: "temp"
+      - path: "Obj"
+        tier: "safe"
+        category: "build"
+      - path: "Logs"
+        tier: "safe"
+        category: "temp"
+      - path: "Builds"
+        tier: "deep"
+        category: "build"
+
   - name: "Godot"
     triggers: ["project.godot"]
     targets:
       - path: ".godot"
         tier: "safe"
+        category: "cache"
 
   # ---------------------------------------------------------
-  # ANDROID
-  # ---------------------------------------------------------
-  - name: "Android"
-    triggers: ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
-    targets:
-      - path: ".gradle"
-        tier: "safe"
-      - path: "build"
-        tier: "safe"
-      - path: ".cxx"
-        tier: "safe"
-
-  # ---------------------------------------------------------
-  # R
+  # R & JULIA
   # ---------------------------------------------------------
   - name: "R"
     triggers: ["*.Rproj", "DESCRIPTION"]
     targets:
       - path: ".Rproj.user"
         tier: "safe"
+        category: "cache"
       - path: ".Rhistory"
         tier: "safe"
+        category: "temp"
       - path: ".RData"
+        tier: "deep"
+        category: "cache"
+
+  - name: "Julia"
+    triggers: ["Project.toml"]
+    targets:
+      - path: ".julia"
         tier: "safe"
+        category: "cache"
 
   # ---------------------------------------------------------
   # LATEX
@@ -288,24 +473,34 @@ rules:
     targets:
       - path: "*.aux"
         tier: "safe"
+        category: "temp"
       - path: "*.log"
         tier: "safe"
+        category: "temp"
       - path: "*.out"
         tier: "safe"
+        category: "temp"
       - path: "*.toc"
         tier: "safe"
+        category: "temp"
       - path: "*.fls"
         tier: "safe"
+        category: "temp"
       - path: "*.fdb_latexmk"
         tier: "safe"
+        category: "temp"
       - path: "*.synctex.gz"
         tier: "safe"
+        category: "temp"
       - path: "*.bbl"
         tier: "safe"
+        category: "temp"
       - path: "*.blg"
         tier: "safe"
+        category: "temp"
       - path: "*.xdv"
         tier: "safe"
+        category: "temp"
 
   # ---------------------------------------------------------
   # SCALA
@@ -315,14 +510,19 @@ rules:
     targets:
       - path: "target"
         tier: "safe"
+        category: "build"
       - path: "project/target"
         tier: "safe"
+        category: "build"
       - path: "project/project"
         tier: "safe"
+        category: "cache"
       - path: ".bsp"
         tier: "safe"
+        category: "cache"
       - path: ".metals"
         tier: "safe"
+        category: "cache"
 
   # ---------------------------------------------------------
   # HASKELL
@@ -332,10 +532,13 @@ rules:
     targets:
       - path: "dist"
         tier: "deep"
+        category: "build"
       - path: "dist-newstyle"
         tier: "safe"
+        category: "build"
       - path: ".stack-work"
         tier: "safe"
+        category: "build"
 
   # ---------------------------------------------------------
   # ZIG
@@ -345,38 +548,57 @@ rules:
     targets:
       - path: "zig-cache"
         tier: "safe"
+        category: "cache"
+      - path: ".zig-cache"
+        tier: "safe"
+        category: "cache"
       - path: "zig-out"
         tier: "safe"
+        category: "build"
 
   # ---------------------------------------------------------
-  # FLUTTER
+  # FLUTTER / DART
   # ---------------------------------------------------------
-  - name: "Flutter"
+  - name: "Flutter / Dart"
     triggers: ["pubspec.yaml"]
     targets:
       - path: "build"
         tier: "safe"
+        category: "build"
       - path: ".dart_tool"
         tier: "safe"
+        category: "cache"
       - path: ".pub-cache"
         tier: "safe"
+        category: "deps"
 
   # ---------------------------------------------------------
   # C / C++
   # ---------------------------------------------------------
   - name: "C / C++"
-    triggers: ["CMakeLists.txt", "Makefile", "*.vcxproj"]
+    triggers: ["CMakeLists.txt", "Makefile", "*.vcxproj", "meson.build"]
     targets:
       - path: "build"
         tier: "safe"
+        category: "build"
       - path: "out"
         tier: "safe"
+        category: "build"
       - path: "bin"
         tier: "deep"
+        category: "build"
       - path: "obj"
         tier: "safe"
+        category: "build"
       - path: ".cache"
         tier: "safe"
+        category: "cache"
+      - path: "cmake-build-debug"
+        tier: "safe"
+        category: "build"
+      - path: "cmake-build-release"
+        tier: "safe"
+        category: "build"
 
   # ---------------------------------------------------------
   # OCAML
@@ -386,71 +608,51 @@ rules:
     targets:
       - path: "_build"
         tier: "safe"
+        category: "build"
 
   # ---------------------------------------------------------
-  # ASTRO
+  # OS & EDITOR CACHES (Applied when global_targets enabled)
   # ---------------------------------------------------------
-  - name: "Astro"
-    triggers: ["astro.config.mjs", "astro.config.ts", "astro.config.js"]
-    targets:
-      - path: ".astro"
-        tier: "safe"
-
-  # ---------------------------------------------------------
-  # DOCUSAURUS
-  # ---------------------------------------------------------
-  - name: "Docusaurus"
-    triggers: ["docusaurus.config.js", "docusaurus.config.ts"]
-    targets:
-      - path: ".docusaurus"
-        tier: "safe"
-
-  # ---------------------------------------------------------
-  # NX WORKSPACES
-  # ---------------------------------------------------------
-  - name: "Nx"
-    triggers: ["nx.json"]
-    targets:
-      - path: ".nx/cache"
-        tier: "safe"
-      - path: ".nx/workspace-data"
-        tier: "safe"
-
-  # ---------------------------------------------------------
-  # GLOBAL OS / EDITOR JUNK (Always applies)
-  # ---------------------------------------------------------
-  - name: "OS & Editor Caches"
-    triggers: [] # Empty array means this applies everywhere globally
-    targets:
-      - path: ".DS_Store"
-        tier: "safe"
-      - path: "__MACOSX"
-        tier: "safe"
-      - path: "Thumbs.db"
-        tier: "safe"
-      - path: "desktop.ini"
-        tier: "safe"
-      - path: "crashreports"
-        tier: "safe"
-      - path: ".idea"
-        tier: "deep"
-      - path: ".vscode"
-        tier: "deep"
+global_targets:
+  - path: ".DS_Store"
+    tier: "safe"
+    category: "temp"
+  - path: "__MACOSX"
+    tier: "safe"
+    category: "temp"
+  - path: "Thumbs.db"
+    tier: "safe"
+    category: "temp"
+  - path: "desktop.ini"
+    tier: "safe"
+    category: "temp"
+  - path: "crashreports"
+    tier: "safe"
+    category: "temp"
+  - path: ".idea"
+    tier: "deep"
+    category: "cache"
+  - path: ".vscode"
+    tier: "deep"
+    category: "cache"
 
 # ---------------------------------------------------------
 # GLOBAL DANGER ZONE
-# (Hardcoded fallbacks - if a user adds these to a rule
-# by mistake, the engine should STILL reject deletion).
+# Hardcoded safety floor — engine rejects deletion even if
+# a rule or community override targets these.
 # ---------------------------------------------------------
 danger_zone:
   - ".env"
   - ".env.local"
   - ".env.development"
   - ".env.production"
+  - ".env.test"
+  - ".env.staging"
   - "package-lock.json"
   - "yarn.lock"
   - "pnpm-lock.yaml"
   - "bun.lockb"
+  - "bun.lock"
   - "Cargo.lock"
   - "poetry.lock"
   - "Pipfile.lock"
@@ -458,4 +660,12 @@ danger_zone:
   - "Gemfile.lock"
   - "composer.lock"
   - "mix.lock"
+  - "go.sum"
+  - "flake.lock"
   - ".git"
+  - ".ssh"
+  - "id_rsa"
+  - "id_ed25519"
+  - "credentials.json"
+  - "*.pem"
+  - "*.key"

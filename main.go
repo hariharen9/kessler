@@ -9,7 +9,14 @@ import (
 //go:embed assets/default-rules.yaml
 var defaultRules []byte
 
+var (
+	version = "dev"
+	commit  = "none"
+)
+
 func main() {
 	cmd.RulesData = defaultRules
+	cmd.Version = version
+	cmd.Commit = commit
 	cmd.Execute()
 }

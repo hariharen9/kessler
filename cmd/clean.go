@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hariharen9/kessler/engine"
+	"github.com/hariharen9/kessler/internal/cliui"
 	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 )
@@ -19,9 +21,12 @@ var (
 	cleanConfirm        bool
 	cleanPermanent      bool
 	cleanDryRun         bool
+	cleanJSON           bool
 	cleanMinSize        string
 	cleanOlderThan      string
 	cleanIncludeIgnored bool
+	cleanCategories     []string
+	cleanTypes          []string
 )
 
 var cleanCmd = &cobra.Command{
@@ -29,253 +34,274 @@ var cleanCmd = &cobra.Command{
 	Short: "Non-interactively clean project artifacts",
 	Long: `Scan and clean build artifacts without the TUI.
 
-Kessler defaults to a dry-run preview. To execute the cleaning:
-- In an interactive terminal, it will ask for a [y/N] confirmation.
-- In scripts (non-interactive), you must use the --force or --confirm flag.
+Kessler defaults to a dry-run preview in non-interactive environments:
+- Interactive terminal: previews targets and prompts [y/N].
+- Scripts / CI: requires --confirm or --force to delete.
 
-Examples:
-  kessler clean ~/Projects                         # Shows preview + asks y/n
-  kessler clean ~/Projects --confirm                # Clean without asking (good for scripts)
-  kessler clean ~/Projects --deep --force           # Deep clean (builds/binaries) without asking
-  kessler clean ~/Projects --older-than 30d         # Shows preview only if not a terminal`,
+Exit codes:
+  0  Success (or dry-run / aborted cleanly)
+  1  Configuration, rule, or scan error
+  2  Blocked by active processes or partial deletion failure`,
 	RunE: runClean,
 }
 
 func init() {
-	cleanCmd.Flags().BoolVarP(&cleanForce, "force", "f", false, "Skip confirmation prompts (force execute)")
-	cleanCmd.Flags().BoolVarP(&cleanConfirm, "confirm", "c", false, "Confirm execution (bypass dry-run)")
-	cleanCmd.Flags().BoolVarP(&cleanPermanent, "permanent", "p", false, "Permanently delete instead of moving to trash")
+	cleanCmd.Flags().BoolVarP(&cleanForce, "force", "f", false, "Skip confirmation prompts and active-process blocks")
+	cleanCmd.Flags().BoolVarP(&cleanConfirm, "confirm", "c", false, "Confirm execution (bypass dry-run in scripts)")
+	cleanCmd.Flags().BoolVarP(&cleanPermanent, "permanent", "p", false, "Permanently delete instead of moving to OS Trash")
 	cleanCmd.Flags().BoolVar(&cleanDryRun, "dry-run", false, "Show what would be cleaned without deleting")
+	cleanCmd.Flags().BoolVarP(&cleanJSON, "json", "j", false, "Output structured clean report as JSON")
 	cleanCmd.Flags().StringVarP(&cleanMinSize, "min-size", "m", "", "Only clean projects above this size (e.g. 100MB, 1GB)")
-	cleanCmd.Flags().StringVarP(&cleanOlderThan, "older-than", "o", "", "Only clean projects not touched in N days (e.g. 30d)")
-	cleanCmd.Flags().BoolVar(&cleanIncludeIgnored, "include-ignored", false, "Include gitignored artifacts in cleaning")
+	cleanCmd.Flags().StringVarP(&cleanOlderThan, "older-than", "o", "", "Only clean projects untouched for N days (e.g. 30d)")
+	cleanCmd.Flags().BoolVar(&cleanIncludeIgnored, "include-ignored", false, "Include gitignored directories in cleaning")
+	cleanCmd.Flags().StringSliceVar(&cleanCategories, "category", nil, "Filter by category: cache, deps, build, temp, ignored")
+	cleanCmd.Flags().StringSliceVar(&cleanTypes, "type", nil, "Filter by ecosystem name (substring, repeatable)")
 
 	rootCmd.AddCommand(cleanCmd)
 }
 
 func runClean(cmd *cobra.Command, args []string) error {
-	scanPaths := []string{"."}
-	if len(args) > 0 {
-		scanPaths = args
-	}
+	ctx, stop := signalContext()
+	defer stop()
 
-	scanner, err := engine.NewScannerMerged(RulesData, CommunityRulesData, UserRulesData, excludes)
+	scanPaths := resolveScanPaths(args)
+	scanner, err := newScanner()
 	if err != nil {
 		return fmt.Errorf("failed to load rules: %w", err)
 	}
 
-	fmt.Println("\n  🛰️  Scanning for debris...")
-	projects, err := scanner.Scan(scanPaths)
+	if !cleanJSON {
+		fmt.Println("\n  🛰️  Scanning for debris...")
+	}
+	start := time.Now()
+	projects, err := scanner.Scan(ctx, scanPaths, engine.ScanOptions{
+		IncludeGlobalTargets: includeGlobalTargets,
+	}, nil)
 	if err != nil {
 		return fmt.Errorf("scan failed: %w", err)
 	}
 
-	// Build filter options
-	opts := engine.FilterOptions{IncludeDeep: deep, ShowIgnored: cleanIncludeIgnored}
-
-	if cleanMinSize != "" {
-		size, err := parseSize(cleanMinSize)
-		if err != nil {
-			return fmt.Errorf("invalid --min-size value %q: %w", cleanMinSize, err)
-		}
-		opts.MinSize = size
-	}
-
-	if cleanOlderThan != "" {
-		dur, err := parseDuration(cleanOlderThan)
-		if err != nil {
-			return fmt.Errorf("invalid --older-than value %q: %w", cleanOlderThan, err)
-		}
-		opts.OlderThan = dur
+	opts, err := buildFilterOptions(deep, cleanIncludeIgnored, cleanMinSize, cleanOlderThan, cleanCategories, cleanTypes)
+	if err != nil {
+		return err
 	}
 
 	filtered := engine.FilterProjects(projects, opts)
-
-	// Sort by size (largest first)
 	sort.Slice(filtered, func(i, j int) bool {
 		return filtered[i].TotalSize > filtered[j].TotalSize
 	})
 
 	if len(filtered) == 0 {
-		fmt.Println("  No project artifacts match the current filters. Orbit is clear! 🛰️")
-		fmt.Println()
+		if cleanJSON {
+			return json.NewEncoder(os.Stdout).Encode(engine.CleanResult{Items: []engine.ItemResult{}})
+		}
+		fmt.Print("  No project artifacts match the current filters. Orbit is clear! 🛰️\n\n")
 		return nil
 	}
 
-	// Collect all artifacts to clean
-	var artifacts []engine.Artifact
+	var items []engine.CleanItem
 	var totalSize int64
 	for _, p := range filtered {
 		for _, a := range p.Artifacts {
-			artifacts = append(artifacts, a)
+			items = append(items, engine.CleanItem{
+				ProjectRoot: p.Path,
+				Artifact:    a,
+			})
 			totalSize += a.Size
 		}
 	}
 
-	// Show summary and preview
-	modeStr := "Safe"
-	if deep {
-		modeStr = "Deep"
+	mode := engine.CleanModeTrash
+	if cleanPermanent {
+		mode = engine.CleanModePermanent
 	}
-	fmt.Printf("  Found %d projects with %s of debris (%s mode)\n\n", len(filtered), formatBytes(totalSize), modeStr)
 
-	// Always show what will be cleaned
-	for _, p := range filtered {
-		fmt.Printf("  📁 %s (%s) — %s\n", filepath.Base(p.Path), p.Type, formatBytes(p.TotalSize))
-		for _, a := range p.Artifacts {
-			fmt.Printf("     └─ %s [%s] %s\n", filepath.Base(a.Path), a.Tier, formatBytes(a.Size))
+	if !cleanJSON {
+		names := engine.BuildDisplayNames(filtered, scanPaths)
+		modeLabel := "Safe mode"
+		if deep {
+			modeLabel = "Deep mode"
 		}
+		fmt.Println(cliui.Banner("CLEAN", fmt.Sprintf("%d projects  •  %s  •  %s", len(filtered), engine.FormatBytes(totalSize), modeLabel)))
+		for _, p := range filtered {
+			fmt.Printf("  %s %s  %s  %s\n",
+				cliui.EcoChip(p.Type),
+				cliui.Bold(names[p.Path], cliui.ColText),
+				cliui.Fg("("+engine.ShortEcosystem(p)+")", cliui.ColMuted),
+				cliui.Bold(engine.FormatBytes(p.TotalSize), cliui.SizeColor(p.TotalSize)))
+			for _, a := range p.Artifacts {
+				rel := a.RelPath
+				if rel == "" {
+					rel = filepath.Base(a.Path)
+				}
+				fmt.Printf("     %s %s %s %s\n",
+					cliui.Fg("└─", cliui.ColBorder),
+					cliui.Fg(rel, cliui.ColSubtext),
+					cliui.Fg(fmt.Sprintf("[%s/%s]", a.Tier, a.Category), cliui.ColMuted),
+					cliui.Fg(engine.FormatBytes(a.Size), cliui.SizeColor(a.Size)))
+			}
+		}
+		fmt.Printf("\n  %s %s\n", cliui.Fg("Total:", cliui.ColMuted), cliui.Bold(fmt.Sprintf("%d artifacts, %s", len(items), engine.FormatBytes(totalSize)), cliui.ColText))
 	}
-	fmt.Printf("\n  Total: %d artifacts, %s\n", len(artifacts), formatBytes(totalSize))
 
-	// If explicit dry-run, stop here
-	if cleanDryRun {
-		fmt.Println("\n  ── DRY RUN (no files were deleted) ──")
-		fmt.Println()
+	isTerminal := isatty.IsTerminal(os.Stdin.Fd()) || isatty.IsCygwinTerminal(os.Stdin.Fd())
+	shouldDryRun := cleanDryRun || (!cleanForce && !cleanConfirm && !isTerminal)
+
+	if shouldDryRun {
+		res := engine.Clean(ctx, engine.CleanRequest{
+			Items:      items,
+			Mode:       mode,
+			DryRun:     true,
+			DangerZone: scanner.Config.DangerZone,
+		})
+		if cleanJSON {
+			return json.NewEncoder(os.Stdout).Encode(res)
+		}
+		if cleanDryRun {
+			fmt.Print("\n  ── DRY RUN (no files were deleted) ──\n\n")
+		} else {
+			fmt.Println("\n  ── DRY RUN (no --force or --confirm flag in non-interactive mode) ──")
+			fmt.Print("  Use --confirm to execute this cleaning in scripts.\n\n")
+		}
 		return nil
 	}
 
-	// Logic for default dry-run vs execution
-	shouldExecute := cleanForce || cleanConfirm
-
-	// If not forced/confirmed, ask if interactive, or dry-run if scripted
-	if !shouldExecute {
-		// Check if we are in an interactive terminal
-		isTerminal := isatty.IsTerminal(os.Stdin.Fd()) || isatty.IsCygwinTerminal(os.Stdin.Fd())
-
-		if !isTerminal {
-			fmt.Println("\n  ── DRY RUN (No --force or --confirm flag provided in non-interactive mode) ──")
-			fmt.Println("  Use --confirm to execute this cleaning in scripts.")
-			fmt.Println()
-			return nil
+	if !cleanForce && !cleanConfirm && isTerminal {
+		prompt := "Proceed with cleaning?"
+		switch {
+		case deep && cleanIncludeIgnored:
+			prompt = "⚠️  Deep clean + gitignored directories. Proceed?"
+		case deep:
+			prompt = "⚠️  Deep clean includes builds & binaries. Proceed?"
+		case cleanIncludeIgnored:
+			prompt = "⚠️  Includes gitignored directories. Proceed?"
 		}
-
-		// Ask for confirmation in interactive mode
-		label := "Proceed with cleaning?"
-		if deep {
-			label = "⚠️  Deep clean includes builds & binaries. Proceed?"
-		}
-		if cleanIncludeIgnored {
-			label = "⚠️  Includes gitignored files. Proceed?"
-			if deep {
-				label = "⚠️  Deep clean + gitignored files. Proceed?"
-			}
-		}
-		fmt.Printf("\n  %s [y/N] ", label)
-		reader := bufio.NewReader(os.Stdin)
-		input, _ := reader.ReadString('\n')
-		input = strings.TrimSpace(strings.ToLower(input))
-		if input != "y" && input != "yes" {
-			fmt.Println("  Aborted. No files were deleted.")
-			fmt.Println()
-			return nil
-		}
-		shouldExecute = true
-	}
-
-	// Clean
-	method := "moving to Trash"
-	if cleanPermanent {
-		method = "permanently deleting"
-	}
-	fmt.Printf("\n  🧹 Cleaning %d artifacts (%s)...\n\n", len(artifacts), method)
-
-	// Check for active processes across all projects being cleaned
-	var activeProcsFound bool
-	for _, p := range filtered {
-		procs := engine.GetActiveProcessesInPath(p.Path)
-		if len(procs) > 0 {
-			activeProcsFound = true
-			fmt.Printf("  ⚠️  ACTIVE PROCESSES in %s:\n", filepath.Base(p.Path))
-			for _, proc := range procs {
-				fmt.Printf("     └─ %s (PID: %d)\n", proc.Name, proc.PID)
-			}
-		}
-	}
-
-	if activeProcsFound && !cleanForce {
-		isTerminal := isatty.IsTerminal(os.Stdin.Fd()) || isatty.IsCygwinTerminal(os.Stdin.Fd())
-		if isTerminal {
-			fmt.Printf("\n  ⚠️  Proceed with cleaning active projects? [y/N] ")
-			reader := bufio.NewReader(os.Stdin)
-			input, _ := reader.ReadString('\n')
-			input = strings.TrimSpace(strings.ToLower(input))
-			if input != "y" && input != "yes" {
-				fmt.Println("  Aborted. No files were deleted.")
-				fmt.Println()
-				return nil
-			}
-		} else {
-			fmt.Println("\n  ❌ Error: Active processes detected. Use --force to clean anyway in non-interactive mode.")
-			fmt.Println()
+		fmt.Printf("\n  %s [y/N] ", prompt)
+		input, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		if ans := strings.TrimSpace(strings.ToLower(input)); ans != "y" && ans != "yes" {
+			fmt.Print("  Aborted. No files were deleted.\n\n")
 			return nil
 		}
 	}
 
-	var freedSpace int64
-	var failedCount int
-	var failedPaths []string
+	// Single cached OS process table snapshot for all projects.
+	snap := engine.SnapshotActiveProcesses()
+	allowActive := cleanForce
 
-	for _, a := range artifacts {
-		var delErr error
-		if cleanPermanent {
-			delErr = os.RemoveAll(a.Path)
-		} else {
-			absPath, pathErr := filepath.Abs(a.Path)
-			if pathErr == nil {
-				delErr = engine.MoveToTrash(absPath)
-			} else {
-				delErr = pathErr
-			}
-		}
-
-		if delErr != nil {
-			failedCount++
-			failedPaths = append(failedPaths, a.Path)
-			fmt.Printf("  ✗ %s — %v\n", filepath.Base(a.Path), delErr)
-		} else {
-			freedSpace += a.Size
-			fmt.Printf("  ✓ %s (%s)\n", filepath.Base(a.Path), formatBytes(a.Size))
-		}
-	}
-
-	fmt.Printf("\n  ✨ Done! Freed %s", formatBytes(freedSpace))
-	if failedCount > 0 {
-		fmt.Printf(" (%d failed)", failedCount)
-	}
-	fmt.Println()
-	fmt.Println()
-
-	// Offer fallback for failed trash items
-	if failedCount > 0 && !cleanPermanent {
-		if cleanForce {
-			// With --force, auto-fallback to permanent deletion
-			fmt.Println("  Retrying failed items with permanent deletion...")
-			for _, path := range failedPaths {
-				if err := os.RemoveAll(path); err != nil {
-					fmt.Printf("  ✗ %s — %v\n", filepath.Base(path), err)
-				} else {
-					fmt.Printf("  ✓ %s (permanently deleted)\n", filepath.Base(path))
+	if !allowActive {
+		var activeProjects []string
+		for _, p := range filtered {
+			if procs := snap.InPath(p.Path); len(procs) > 0 {
+				activeProjects = append(activeProjects, p.Path)
+				if !cleanJSON {
+					fmt.Printf("\n  ⚠️  ACTIVE PROCESSES in %s:\n", filepath.Base(p.Path))
+					for _, proc := range procs {
+						fmt.Printf("     └─ %s (PID: %d)\n", proc.Name, proc.PID)
+					}
 				}
 			}
-			fmt.Println()
-		} else {
-			fmt.Printf("  ⚠️  %d items failed to trash. Use --permanent to force delete.\n\n", failedCount)
+		}
+		if len(activeProjects) > 0 {
+			if isTerminal && !cleanJSON {
+				fmt.Printf("\n  ⚠️  Proceed with cleaning active projects? [y/N] ")
+				input, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+				if ans := strings.TrimSpace(strings.ToLower(input)); ans == "y" || ans == "yes" {
+					allowActive = true
+				} else {
+					fmt.Print("  Aborted. No files were deleted.\n\n")
+					return nil
+				}
+			} else if !cleanJSON {
+				fmt.Println("\n  ❌ Active processes detected. Re-run with --force to override.")
+				return ExitCodeError{Code: 2}
+			}
 		}
 	}
 
-	// Save to history
-	var totalBefore int64
-	for _, p := range filtered {
-		totalBefore += p.TotalSize
+	if !cleanJSON {
+		method := "moving to Trash"
+		if mode == engine.CleanModePermanent {
+			method = "permanently deleting"
+		}
+		fmt.Printf("\n  🧹 Cleaning %d artifacts (%s)...\n\n", len(items), method)
 	}
-	engine.SaveEntry(engine.ScanHistoryEntry{
-		Timestamp:    time.Now(),
-		ScanPath:     strings.Join(scanPaths, ", "),
-		ProjectCount: len(filtered),
-		TotalSize:    totalBefore,
-		FreedSpace:   freedSpace,
+
+	var progress func(done, total int, item engine.CleanItem, res engine.ItemResult)
+	if !cleanJSON {
+		progress = func(done, total int, item engine.CleanItem, res engine.ItemResult) {
+			name := item.Artifact.RelPath
+			if name == "" {
+				name = filepath.Base(item.Artifact.Path)
+			}
+			switch res.Status {
+			case engine.StatusCleaned:
+				fmt.Printf("  ✓ %s (%s)\n", name, engine.FormatBytes(item.Artifact.Size))
+			case engine.StatusBlocked:
+				fmt.Printf("  ⊘ %s — blocked: %s\n", name, res.Reason)
+			case engine.StatusFailed:
+				fmt.Printf("  ✗ %s — %s\n", name, res.Reason)
+			}
+		}
+	}
+
+	res := engine.Clean(ctx, engine.CleanRequest{
+		Items:           items,
+		Mode:            mode,
+		AllowActive:     allowActive,
+		DangerZone:      scanner.Config.DangerZone,
+		ProcessSnapshot: snap,
+		OnProgress:      progress,
 	})
 
+	// Retry failed trash operations permanently only when --force is explicitly set.
+	if res.FailedCount > 0 && mode == engine.CleanModeTrash && cleanForce {
+		if !cleanJSON {
+			fmt.Println("\n  Retrying failed trash items with permanent deletion (--force)...")
+		}
+		retryRes := engine.Clean(ctx, engine.CleanRequest{
+			Items:           res.FailedItems,
+			Mode:            engine.CleanModePermanent,
+			AllowActive:     true,
+			DangerZone:      scanner.Config.DangerZone,
+			ProcessSnapshot: snap,
+			OnProgress:      progress,
+		})
+		res.FreedSpace += retryRes.FreedSpace
+		res.CleanedCount += retryRes.CleanedCount
+		res.FailedCount = retryRes.FailedCount
+		res.FailedItems = retryRes.FailedItems
+	}
+
+	engine.SaveEntry(engine.ScanHistoryEntry{
+		Timestamp:    time.Now(),
+		Action:       engine.ActionClean,
+		ScanPath:     strings.Join(scanPaths, ", "),
+		ProjectCount: len(filtered),
+		TotalSize:    totalSize,
+		FreedSpace:   res.FreedSpace,
+		DurationMs:   time.Since(start).Milliseconds(),
+	})
+
+	if cleanJSON {
+		if err := json.NewEncoder(os.Stdout).Encode(res); err != nil {
+			return err
+		}
+	} else {
+		fmt.Printf("\n  ✨ Done! Freed %s (%d cleaned", engine.FormatBytes(res.FreedSpace), res.CleanedCount)
+		if res.BlockedCount > 0 {
+			fmt.Printf(", %d blocked", res.BlockedCount)
+		}
+		if res.FailedCount > 0 {
+			fmt.Printf(", %d failed", res.FailedCount)
+		}
+		fmt.Print(")\n\n")
+		if res.FailedCount > 0 && mode == engine.CleanModeTrash && !cleanForce {
+			fmt.Printf("  ⚠️  %d item(s) could not be moved to Trash. Use --permanent to delete directly.\n\n", res.FailedCount)
+		}
+	}
+
+	if res.FailedCount > 0 || res.BlockedCount > 0 {
+		return ExitCodeError{Code: 2}
+	}
 	return nil
 }

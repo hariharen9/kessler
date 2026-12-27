@@ -1,7 +1,12 @@
 package engine
 
-import "time"
+import (
+	"time"
 
+	"github.com/hariharen9/kessler/internal/platform"
+)
+
+// Tier represents the risk level of cleaning an artifact.
 type Tier string
 
 const (
@@ -11,91 +16,129 @@ const (
 	TierIgnored Tier = "ignored"
 )
 
+// Category classifies what kind of disk artifact a target represents.
+type Category string
+
+const (
+	CategoryCache   Category = "cache"
+	CategoryDeps    Category = "deps"
+	CategoryBuild   Category = "build"
+	CategoryTemp    Category = "temp"
+	CategoryIgnored Category = "ignored"
+)
+
+// RuleTarget describes a cleanable path inside a matched project directory.
 type RuleTarget struct {
-	Path string `yaml:"path"`
-	Tier Tier   `yaml:"tier"`
+	Path     string   `yaml:"path"`
+	Tier     Tier     `yaml:"tier"`
+	Category Category `yaml:"category,omitempty"`
 }
 
+// Rule matches project directories via trigger files and defines cleanable targets.
 type Rule struct {
 	Name     string       `yaml:"name"`
 	Triggers []string     `yaml:"triggers"`
 	Targets  []RuleTarget `yaml:"targets"`
 }
 
+// Config is the parsed YAML configuration combining rules, global targets, and danger zone.
 type Config struct {
-	Rules      []Rule   `yaml:"rules"`
-	DangerZone []string `yaml:"danger_zone"`
+	SchemaVersion int          `yaml:"schema_version,omitempty"`
+	Rules         []Rule       `yaml:"rules"`
+	GlobalTargets []RuleTarget `yaml:"global_targets,omitempty"`
+	DangerZone    []string     `yaml:"danger_zone"`
 }
 
-// MergeConfigs merges a user config into a base config.
-// - Rules with the same Name are merged (user targets are appended).
-// - Rules with new Names are appended.
-// - DangerZone entries are unioned.
-func MergeConfigs(base, user Config) Config {
-	merged := base
-
-	for _, userRule := range user.Rules {
-		found := false
-		for i, baseRule := range merged.Rules {
-			if baseRule.Name == userRule.Name {
-				// Merge triggers (union)
-				triggerSet := make(map[string]bool)
-				for _, t := range baseRule.Triggers {
-					triggerSet[t] = true
-				}
-				for _, t := range userRule.Triggers {
-					if !triggerSet[t] {
-						merged.Rules[i].Triggers = append(merged.Rules[i].Triggers, t)
-					}
-				}
-				// Merge targets (override tier or append new)
-				for _, ut := range userRule.Targets {
-					foundTarget := false
-					for j, mt := range merged.Rules[i].Targets {
-						if mt.Path == ut.Path {
-							merged.Rules[i].Targets[j].Tier = ut.Tier
-							foundTarget = true
-							break
-						}
-					}
-					if !foundTarget {
-						merged.Rules[i].Targets = append(merged.Rules[i].Targets, ut)
-					}
-				}
-				found = true
-				break
-			}
-		}
-		if !found {
-			merged.Rules = append(merged.Rules, userRule)
-		}
-	}
-
-	// Union danger zone
-	dangerSet := make(map[string]bool)
-	for _, d := range merged.DangerZone {
-		dangerSet[d] = true
-	}
-	for _, d := range user.DangerZone {
-		if !dangerSet[d] {
-			merged.DangerZone = append(merged.DangerZone, d)
-		}
-	}
-
-	return merged
-}
-
+// Artifact is a concrete file or directory discovered during a scan.
 type Artifact struct {
-	Path    string
-	Size    int64
-	Tier    Tier
-	ModTime time.Time
+	Path     string
+	RelPath  string
+	Size     int64
+	Tier     Tier
+	Category Category
+	ModTime  time.Time
+	RuleName string
 }
 
+// Project represents a detected development project and its cleanable artifacts.
 type Project struct {
-	Path        string
-	Type        string // e.g., "Node.js", "Python"
-	Artifacts   []Artifact
-	TotalSize   int64
-	LastModTime time.Time
+	Path            string
+	Type            string   // Primary ecosystem label (or combined display label)
+	Types           []string // All matched ecosystem rule names
+	WorkspaceRoot   string   // Enclosing monorepo/workspace root if detected
+	GitRoot         string   // Enclosing git repository root if inside a git repo
+	Artifacts       []Artifact
+	TotalSize       int64
+	LastModTime     time.Time // Best activity timestamp (source mtime / git commit, falling back to artifact mtime)
+	SourceModTime   time.Time
+	ArtifactModTime time.Time
+}
+
+// ScanOptions configures optional scanner behaviors.
+type ScanOptions struct {
+	IncludeGlobalTargets bool
+}
+
+// ScanProgress reports live progress during a scan.
+type ScanProgress struct {
+	DirsChecked   int
+	ProjectsFound int
+	CurrentDir    string
+	LatestProject string
+	TotalSize     int64
+	Elapsed       time.Duration
+}
+
+// FilterOptions controls post-scan filtering for CLI and TUI views.
+type FilterOptions struct {
+	IncludeDeep bool
+	ShowIgnored bool
+	MinSize     int64
+	OlderThan   time.Duration
+	Categories  []Category // Empty means all categories
+	Types       []string   // Empty means all ecosystem names (case-insensitive substring match)
+}
+
+// ExplainTarget describes how a single candidate target was evaluated for a project path.
+type ExplainTarget struct {
+	Path     string   `json:"path"`
+	Tier     Tier     `json:"tier"`
+	Category Category `json:"category"`
+	RuleName string   `json:"ruleName"`
+	Status   string   `json:"status"` // "cleanable", "danger-zone", "git-tracked", "symlink-escape", "missing", "empty", "danger-content"
+	Reason   string   `json:"reason,omitempty"`
+	Size     int64    `json:"size,omitempty"`
+}
+
+// ExplainResult explains why Kessler matched (or skipped) a directory.
+type ExplainResult struct {
+	Path            string          `json:"path"`
+	MatchedRules    []string        `json:"matchedRules"`
+	MatchedTriggers []string        `json:"matchedTriggers"`
+	GitRoot         string          `json:"gitRoot,omitempty"`
+	WorkspaceRoot   string          `json:"workspaceRoot,omitempty"`
+	IgnoredByMarker bool            `json:"ignoredByMarker"`
+	Targets         []ExplainTarget `json:"targets"`
+	GitIgnoredDirs  []string        `json:"gitIgnoredDirs,omitempty"`
+}
+
+// ActiveProcess is re-exported from internal/platform.
+type ActiveProcess = platform.ActiveProcess
+
+// ProcessSnapshot is re-exported from internal/platform.
+type ProcessSnapshot = platform.ProcessSnapshot
+
+// SnapshotActiveProcesses captures all active process CWDs once.
+func SnapshotActiveProcesses() *ProcessSnapshot {
+	return platform.SnapshotActiveProcesses()
+}
+
+// GetActiveProcessesInPath returns active processes whose CWD is inside targetPath.
+func GetActiveProcessesInPath(targetPath string) []ActiveProcess {
+	return platform.SnapshotActiveProcesses().InPath(targetPath)
+}
+
+// MoveToTrash moves a file or directory to the OS trash/recycle bin.
+func MoveToTrash(absPath string) error {
+	return platform.MoveToTrash(absPath)
 }
