@@ -2,122 +2,136 @@ package tui
 
 import (
 	"fmt"
-	"strings"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/hariharen9/kessler/engine"
 )
 
-func (m UIModel) viewGlobalTab() string {
-	t := m.theme
-	w := maxInt(50, m.effectiveWidth()-4)
+func listRows(bodyH int) (rows int, roomy bool) {
+	roomy = bodyH >= 20
+	if roomy {
+		return bodyH - 7, true
+	}
+	return max(3, bodyH-4), false
+}
 
-	var sb strings.Builder
-	sb.WriteString(" " + t.bold(t.Text).Render("GLOBAL CACHES, CONTAINERS & MODELS") + "\n")
-	sb.WriteString(" " + t.fg(t.Muted).Italic(true).Render("Shared system resources — cleaning affects all projects on this machine.") + "\n\n")
+func (m UIModel) viewGlobalTab(w, sideW, h int) page {
+	t := m.theme
+	p := page{keys: []hint{{key: "space", label: "Pick"}, {key: "enter", label: "Clean"}, {key: "r", label: "Rescan"}, {key: "tab", label: "Next tab"}, {key: "T", label: "Theme"}}}
 
 	if m.globalCleaning {
-		sb.WriteString(fmt.Sprintf("  %s  %s\n", m.spinner.View(), t.bold(t.Warning).Render("Cleaning selected global caches...")))
-		return sb.String()
+		p.main = []string{m.spinner.View() + " " + bold(t.Text, "Cleaning the caches you picked"), "",
+			fg(t.Muted, "This can take a few minutes. Each tool cleans up its own cache.")}
+		return p
 	}
-
 	if m.globalScanning {
 		ratio := 0.0
 		if m.globalTotal > 0 {
 			ratio = float64(m.globalProcessed) / float64(m.globalTotal)
 		}
-		sb.WriteString(fmt.Sprintf("  %s  Scanning caches... %s [%d/%d]\n\n",
-			m.spinner.View(),
-			renderBar(ratio, 30, t.Primary, t.BarTrack),
-			m.globalProcessed, m.globalTotal))
-		sb.WriteString(fmt.Sprintf("  Checking : %s\n", t.fg(t.Accent).Render(m.globalCurrentCache)))
-		sb.WriteString(fmt.Sprintf("  Found    : %s\n", t.bold(t.Danger).Render(engine.FormatBytes(m.globalTotalSize))))
-		return sb.String()
+		p.main = []string{
+			m.spinner.View() + " " + bold(t.Text, "Measuring shared caches"), "",
+			gauge(ratio, min(50, w), t.Primary, t.Line),
+			spread(fg(t.Subtext, fmt.Sprintf("%d of %d", m.globalProcessed, m.globalTotal)), bold(t.Debris, engine.FormatBytes(m.globalTotalSize))+fg(t.Subtext, " found"), min(50, w)),
+			"", fg(t.Muted, m.globalCurrentCache),
+		}
+		return p
 	}
-
 	if len(m.globalCaches) == 0 {
-		sb.WriteString("  " + t.fg(t.Success).Render("No global caches detected. System is spotless!") + "\n")
-		return sb.String()
+		p.main = []string{bold(t.Text, "No shared caches found"), "", fg(t.Subtext, "Package managers, containers and models keep theirs here once you use them.")}
+		return p
 	}
 
-	var maxSize, totalSize, selSize int64
-	selCount := 0
+	var total, biggest, picked int64
+	count := 0
+	byKind := map[string]share{}
 	for i, c := range m.globalCaches {
-		totalSize += c.Size
-		if c.Size > maxSize {
-			maxSize = c.Size
-		}
+		total += c.Size
+		biggest = max(biggest, c.Size)
 		if m.globalSelected[i] {
-			selSize += c.Size
-			selCount++
+			picked += c.Size
+			count++
 		}
+		label, color := cacheKind(c.Category)
+		byKind[label] = share{label, byKind[label].size + c.Size, color}
+	}
+	cursor := max(0, min(m.globalCursor, len(m.globalCaches)-1))
+	focused := m.globalCaches[cursor]
+
+	rows, roomy := listRows(h)
+	lines := []string{spread(bold(t.Debris, engine.FormatBytes(total))+fg(t.Subtext, " in ")+bold(t.Text, plural(len(m.globalCaches), "shared cache", "shared caches")),
+		fg(t.Muted, "Used by every project on this computer"), w)}
+	if roomy {
+		shares := topShares(byKind, 5, t.Muted)
+		lines = append(lines, "", shareBar(shares, w), t.shareLegend(shares, w), "")
+	} else {
+		lines = append(lines, "")
+	}
+	detail := m.cacheDetail(focused, w)
+	if sideW > 0 {
+		p.side = append([]string{""}, m.cacheDetail(focused, sideW-4)...)
+	} else if room := rows - len(detail) - 1; room >= 4 {
+		rows = room
+	} else {
+		detail = nil
 	}
 
-	sb.WriteString(fmt.Sprintf("  Found %d caches • Total: %s • Selected: %s (%d)\n\n",
-		len(m.globalCaches),
-		t.bold(t.Danger).Render(engine.FormatBytes(totalSize)),
-		t.bold(t.Success).Render(engine.FormatBytes(selSize)),
-		selCount))
-
-	visible := maxInt(6, m.effectiveHeight()-15)
-	start := m.globalCursor - visible/2
-	if start < 0 {
-		start = 0
-	}
-	end := minInt(len(m.globalCaches), start+visible)
-
+	nameW := min(24, max(12, w/4))
+	barW := max(4, w-nameW-32)
+	lines = append(lines, fg(t.Muted, "    "+fit("Cache", nameW)+" "+fit("Kind", 12)+" "+fit("", barW)+fitLeft("Size", 11)))
+	start, end := window(cursor, len(m.globalCaches), rows)
 	for i := start; i < end; i++ {
 		c := m.globalCaches[i]
-		isCursor := i == m.globalCursor
-		ptr := " "
-		if isCursor {
-			ptr = t.bold(t.Primary).Render("›")
-		}
-		chk := " "
+		state := unpicked
 		if m.globalSelected[i] {
-			chk = "x"
+			state = checked
 		}
-		ratio := 0.0
-		if maxSize > 0 {
-			ratio = float64(c.Size) / float64(maxSize)
+		name := fg(t.Subtext, c.Name)
+		if i == cursor {
+			name = bold(t.Text, c.Name)
 		}
-		bar := renderBar(ratio, 10, t.Primary, t.BarTrack)
-
-		catCol := t.Muted
 		if c.Caution {
-			catCol = t.Warning
+			name += fg(t.Warning, " !")
 		}
-		catLabel := padRightVisual(lipgloss.NewStyle().Foreground(catCol).Render(string(c.Category)), 15)
-		caution := ""
-		if c.Caution {
-			caution = t.bold(t.Warning).Render(" ⚠")
-		}
-
-		name := padRightVisual(truncateRight(c.Name, 17), 17)
-		if m.globalSelected[i] {
-			name = t.bold(t.Success).Render(name)
-		} else if isCursor {
-			name = t.bold(t.Text).Render(name)
-		}
-
-		line := fmt.Sprintf(" %s [%s] %s %s %s %s %9s%s", ptr, chk, c.Icon, name, catLabel, bar, engine.FormatBytes(c.Size), caution)
-		if isCursor {
-			line = lipgloss.NewStyle().Background(t.Surface).Render(padRightVisual(line, w))
-		}
-		sb.WriteString(line + "\n")
+		label, color := cacheKind(c.Category)
+		row := " " + t.mark(state) + " " + fit(name, nameW) + " " + fit(fg(color, label), 12) + " " +
+			sizeBar(c.Size, biggest, barW, t.Debris) + fitLeft(fg(t.Text, engine.FormatBytes(c.Size)), 11)
+		lines = append(lines, t.listRow(row, i == cursor, t.scrollMark(i-start, start, end-start, len(m.globalCaches)), w))
 	}
-
-	// Details card for focused cache
-	if m.globalCursor < len(m.globalCaches) {
-		c := m.globalCaches[m.globalCursor]
-		var det strings.Builder
-		det.WriteString(t.bold(t.Text).Render(c.Name) + "  " + t.fg(t.Muted).Render(c.Description) + "\n")
-		det.WriteString(t.fg(t.Muted).Render("Command : ") + t.fg(t.Accent).Render(c.CleanCommand))
-		if c.Caution && c.CautionNote != "" {
-			det.WriteString("\n" + t.bold(t.Warning).Render("⚠ Caution: ") + t.fg(t.Warning).Render(c.CautionNote))
-		}
-		sb.WriteString("\n" + t.card(minInt(w, 92), t.BorderDim).Render(det.String()))
+	if sideW == 0 && detail != nil {
+		lines = append(append(lines, ""), detail...)
 	}
+	p.main = lines
 
-	return sb.String()
+	if count > 0 {
+		p.raise = true
+		p.tray = spread(fg(t.Success, "■ ")+bold(t.Text, engine.FormatBytes(picked))+fg(t.Subtext, " picked: "+plural(count, "cache", "caches")),
+			t.button("enter", "Clean", t.Success), m.effectiveWidth()-4)
+	} else {
+		p.tray = m.placeLine(cursor, len(m.globalCaches), focused.Path)
+	}
+	return p
+}
+
+func (m UIModel) cacheDetail(c engine.GlobalCache, w int) []string {
+	t := m.theme
+	label, color := cacheKind(c.Category)
+	out := []string{spread(bold(t.Text, c.Name), fg(color, label), w)}
+	for _, l := range wrap(c.Description, w) {
+		out = append(out, fg(t.Subtext, l))
+	}
+	if c.Caution && c.CautionNote != "" {
+		out = append(out, "")
+		for i, l := range wrap(c.CautionNote, w-2) {
+			lead := "  "
+			if i == 0 {
+				lead = "! "
+			}
+			out = append(out, fg(t.Warning, lead+l))
+		}
+	}
+	out = append(out, "", fg(t.Muted, "Cleaned with"))
+	for _, l := range wrapCommand(c.CleanCommand, w) {
+		out = append(out, fg(t.Primary, l))
+	}
+	return out
 }

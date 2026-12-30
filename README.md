@@ -36,7 +36,7 @@ Over time, it gets clogged with `node_modules`, `targets`, stray `build/` folder
 - 📜 **Scan History:** Tracks previous sweeps and total space freed to monitor your disk's health over time.
 - 🖱️ **Right-Click Cleaning (Windows):** Review and clean a folder straight from File Explorer via `kessler context-menu --install`.
 - 🤖 **CI / Scripting Mode:** Non-interactive `scan` and `clean` subcommands with JSON output, dry-run, and filtering.
-- 🎨 **Beautiful TUI & Telemetry:** An interactive Charmbracelet dashboard with 4 tabbed views and live "Orbital Telemetry".
+- 🎨 **Beautiful TUI & Telemetry:** An interactive Charmbracelet dashboard with five tabs, five themes and a live map of your debris in orbit.
 
 ---
 
@@ -121,22 +121,27 @@ kessler .               # Scan the current directory
 **TUI Controls:**
 | Key | Action |
 |-----|--------|
-| `↑/↓` or `j/k` | Navigate |
-| `Space` | Toggle selection |
-| `a` | Select / deselect all |
-| `e` | **Select Ecosystem** (Bulk select same project types) |
-| `S` | **Select Stale** (Select projects untouched for >30 days) |
-| `t` | **Toggle Tier** (Safe ↔ Deep mode in Tab 1) |
-| `o` | **Open in Editor** (VS Code / Cursor in Tab 4) |
-| `t` | **Open in Terminal** (Tab 4) |
-| `i` | Toggle gitignored artifacts |
-| `s` | Sort by Size ↔ Name |
-| `/` | Search projects |
-| `p` | Toggle full Project Preview |
-| `1` - `4` | Switch tabs (Projects / Global / History / Launchpad) |
-| `Tab` | Cycle through tabs |
-| `Enter` | Move selected to Trash |
-| `X` | Permanently delete |
+| `1` - `5` | Go to a tab (Projects / Caches / Doctor / History / Launchpad) |
+| `Tab` / `Shift+Tab` | Next / previous tab |
+| `↑/↓` or `j/k` | Move |
+| `PgUp/PgDn` | Move a page |
+| `g` / `G` | First / last |
+| `/` | Search by name, path or type (`Esc` clears it) |
+| `Space` | Pick or unpick |
+| `a` | Pick all or none |
+| `e` | Pick every project of the same type |
+| `S` | Pick stale projects (untouched for over 30 days) |
+| `p` | Look inside a project and pick single items |
+| `t` | Safe only, or safe and builds |
+| `c` | Show one kind: caches, dependencies, builds or temp files |
+| `i` | Show or hide folders that git ignores |
+| `s` | Sort by size, name, age or type |
+| `Enter` | Move what you picked to the trash |
+| `X` | Delete it for good, after asking |
+| `r` | Scan again |
+| `o` / `t` / `f` | On the Launchpad: open in your editor / a terminal / the file manager |
+| `T` | Change the theme |
+| `?` | All keys |
 | `q` | Quit |
 
 </details>

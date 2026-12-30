@@ -9,94 +9,127 @@ import (
 	"github.com/hariharen9/kessler/engine"
 )
 
-func (m UIModel) viewHistoryTab() string {
-	t := m.theme
-	w := maxInt(50, m.effectiveWidth()-4)
-	sum := m.history.Summary()
+const historyDays = 30
 
-	var sb strings.Builder
-	sb.WriteString(" " + t.bold(t.Text).Render("SWEEP HISTORY & TELEMETRY") + "\n\n")
-
-	// KPI strip
-	cardW := maxInt(16, minInt(24, (w-8)/4))
-	kpis := lipgloss.JoinHorizontal(lipgloss.Top,
-		t.card(cardW, t.Success).Render(t.fg(t.Muted).Render("TOTAL FREED")+"\n"+t.bold(t.Success).Render(engine.FormatBytes(sum.TotalFreed))),
-		" ",
-		t.card(cardW, t.Primary).Render(t.fg(t.Muted).Render("SWEEPS")+"\n"+t.bold(t.Text).Render(fmt.Sprintf("%d", sum.TotalSweeps))),
-		" ",
-		t.card(cardW, t.Accent).Render(t.fg(t.Muted).Render("AVG SWEEP")+"\n"+t.bold(t.Text).Render(engine.FormatBytes(sum.AverageFreed))),
-		" ",
-		t.card(cardW, t.Warning).Render(t.fg(t.Muted).Render("BEST SWEEP")+"\n"+t.bold(t.Warning).Render(engine.FormatBytes(sum.BestSweep))),
-	)
-	sb.WriteString(" " + strings.ReplaceAll(kpis, "\n", "\n ") + "\n\n")
-
-	// 30-day sparkline
-	daily := m.history.DailyFreed(30, time.Now())
-	vals := make([]int64, len(daily))
-	var maxDay int64
-	for i, d := range daily {
-		vals[i] = d.Freed
-		if d.Freed > maxDay {
-			maxDay = d.Freed
-		}
+func historyRows(bodyH int) (rows, chartH int) {
+	chartH = min(7, bodyH-15)
+	if chartH < 3 {
+		chartH = 0
+		return max(3, bodyH-4), 0
 	}
-	spark := renderSparkline(vals, 30, t.Success, t.BarTrack)
-	sb.WriteString(fmt.Sprintf("  %s  %s  %s\n\n",
-		t.fg(t.Muted).Render("Last 30 days:"),
-		spark,
-		t.fg(t.Muted).Render("peak "+engine.FormatBytes(maxDay))))
+	return bodyH - chartH - 7, chartH
+}
 
+func (m UIModel) viewHistoryTab(w, h int) page {
+	t := m.theme
+	p := page{keys: []hint{{key: "↑↓", label: "Scroll"}, {key: "tab", label: "Next tab"}, {key: "T", label: "Theme"}}}
 	entries := m.history.Entries
 	if len(entries) == 0 {
-		sb.WriteString("  " + t.fg(t.Muted).Render("No sweeps recorded yet. Run your first sweep!") + "\n")
-		return sb.String()
+		p.main = []string{bold(t.Text, "No history yet"), "", fg(t.Subtext, "Scans and cleanups are listed here once you have done some.")}
+		return p
 	}
 
-	// Table header
-	sb.WriteString("  " + t.bold(t.Primary).Render(fmt.Sprintf("%-16s  %-7s  %-30s  %6s  %10s  %10s",
-		"DATE", "ACTION", "PATH", "PROJS", "DEBRIS", "FREED")) + "\n")
-	sb.WriteString("  " + t.fg(t.BorderDim).Render(strings.Repeat("─", minInt(w-4, 90))) + "\n")
+	sum := m.history.Summary()
+	stats := ""
+	if sum.TotalSweeps > 0 {
+		stats = fg(t.Muted, "Usually ") + fg(t.Subtext, engine.FormatBytes(sum.AverageFreed)) + fg(t.Muted, "   Best ") + fg(t.Subtext, engine.FormatBytes(sum.BestSweep))
+	}
+	lines := []string{spread(bold(t.Success, engine.FormatBytes(sum.TotalFreed))+fg(t.Subtext, " cleaned in ")+bold(t.Text, plural(sum.TotalSweeps, "sweep", "sweeps")), stats, w), ""}
 
-	visible := maxInt(5, m.effectiveHeight()-21)
+	rows, chartH := historyRows(h)
+	if chartH > 0 {
+		lines = append(lines, m.historyChart(w, chartH)...)
+		lines = append(lines, "")
+	}
+
+	pathW := max(8, w-2-18-10-10-12-12-2)
+	lines = append(lines, fg(t.Muted, "  "+fit("When", 18)+fit("What", 10)+fit("Where", pathW)+fitLeft("Projects", 10)+fitLeft("Found", 12)+fitLeft("Cleaned", 12)))
 	total := len(entries)
-	offset := m.historyScroll
-	if offset > maxInt(0, total-visible) {
-		offset = maxInt(0, total-visible)
-	}
-
-	for row := 0; row < visible && offset+row < total; row++ {
-		e := entries[total-1-(offset+row)] // newest first
-		act := strings.ToUpper(string(e.Action))
-		if len(act) > 6 {
-			act = act[:6]
-		}
-		actColor := t.Muted
+	offset := max(0, min(m.historyScroll, total-rows))
+	shown := min(rows, total)
+	for i := 0; i < shown; i++ {
+		e := entries[total-1-offset-i] // newest first
+		what, color := "Scan", t.Muted
 		switch e.Action {
 		case engine.ActionClean:
-			actColor = t.Success
+			what, color = "Cleaned", t.Success
 		case engine.ActionGlobalClean:
-			actColor = t.Warning
+			what, color = "Cache", t.Debris
 		case engine.ActionDaemon:
-			actColor = t.Accent
+			what, color = "Automatic", t.Primary
 		}
-
-		freedStr := t.fg(t.Muted).Render(fmt.Sprintf("%10s", "—"))
-		if e.FreedSpace > 0 {
-			freedStr = t.fg(t.Success).Render(fmt.Sprintf("%10s", engine.FormatBytes(e.FreedSpace)))
+		amount := func(n int64, c lipgloss.Color) string {
+			if n <= 0 {
+				return ""
+			}
+			return fg(c, engine.FormatBytes(n))
 		}
-		debrisStr := t.fg(t.Muted).Render(fmt.Sprintf("%10s", "—"))
-		if e.TotalSize > 0 {
-			debrisStr = t.fg(t.Subtext).Render(fmt.Sprintf("%10s", engine.FormatBytes(e.TotalSize)))
+		projects := ""
+		if e.ProjectCount > 0 {
+			projects = fg(t.Subtext, fmt.Sprint(e.ProjectCount))
 		}
-
-		sb.WriteString(fmt.Sprintf("  %-16s  %s  %-30s  %6d  %s  %s\n",
-			e.Timestamp.Format("2006-01-02 15:04"),
-			padRightVisual(lipgloss.NewStyle().Foreground(actColor).Render(act), 7),
-			truncateMiddle(e.ScanPath, 30),
-			e.ProjectCount,
-			debrisStr,
-			freedStr))
+		row := "  " + fit(fg(t.Subtext, historyTime(e.Timestamp, time.Now())), 18) + fit(fg(color, what), 10) +
+			fit(fg(t.Muted, shorten(e.ScanPath, pathW-2)), pathW) + fitLeft(projects, 10) +
+			fitLeft(amount(e.TotalSize, t.Subtext), 12) + fitLeft(amount(e.FreedSpace, t.Success), 12)
+		lines = append(lines, fit(row, w-1)+t.scrollMark(i, offset, shown, total))
 	}
+	p.main = lines
+	p.tray = fg(t.Subtext, fmt.Sprintf("%d to %d of %d", offset+1, offset+shown, total))
+	return p
+}
 
-	return sb.String()
+func historyTime(at, now time.Time) string {
+	day := func(t time.Time) string { return t.Format("2006-01-02") }
+	switch day(at) {
+	case day(now):
+		return "Today " + at.Format("15:04")
+	case day(now.AddDate(0, 0, -1)):
+		return "Yesterday " + at.Format("15:04")
+	}
+	if at.Year() == now.Year() {
+		return at.Format("2 Jan 15:04")
+	}
+	return at.Format("2 Jan 2006")
+}
+
+// historyChart draws what was cleaned on each of the last 30 days.
+func (m UIModel) historyChart(w, h int) []string {
+	t := m.theme
+	days := m.history.DailyFreed(historyDays, time.Now())
+	var most int64
+	for _, d := range days {
+		most = max(most, d.Freed)
+	}
+	if most == 0 {
+		return append([]string{fg(t.Muted, "Nothing cleaned in the last 30 days")}, make([]string, h)...)
+	}
+	step := min(4, w/len(days))
+	barW := max(1, step-1)
+	chartW := step * len(days)
+	blocks := []rune(" ▁▂▃▄▅▆▇█")
+
+	out := make([]string, 0, h+1)
+	for y := h - 1; y >= 0; y-- {
+		line := ""
+		for _, d := range days {
+			level := int(float64(d.Freed)/float64(most)*float64(h*8) + 0.5)
+			if d.Freed > 0 {
+				level = max(1, level)
+			}
+			cell := string(blocks[max(0, min(8, level-y*8))])
+			color := t.Success
+			if y == 0 && d.Freed == 0 {
+				cell, color = "▁", t.Line
+			}
+			line += fg(color, strings.Repeat(cell, barW)) + strings.Repeat(" ", step-barW)
+		}
+		out = append(out, line)
+	}
+	axis := chartW - (step - barW)
+	line := spread("30 days ago", "Today", axis)
+	if best := "Tallest bar: " + engine.FormatBytes(most); axis >= 50 {
+		line = fit("30 days ago", (axis-len(best))/2) + best
+		line = spread(line, "Today", axis)
+	}
+	return append(out, fg(t.Muted, line))
 }

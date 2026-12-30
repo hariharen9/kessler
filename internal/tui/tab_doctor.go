@@ -1,104 +1,115 @@
 package tui
 
 import (
-	"fmt"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/hariharen9/kessler/engine"
 )
 
 type doctorRow struct {
-	manager  string
-	name     string
-	version  engine.ToolchainVersion
-	active   string
-	reclaim  int64
+	tool    engine.Toolchain
+	version engine.ToolchainVersion
 }
 
-func (m UIModel) viewDoctorTab() string {
-	t := m.theme
-	w := maxInt(50, m.effectiveWidth()-4)
-
-	var sb strings.Builder
-	sb.WriteString(" " + t.bold(t.Text).Render("ENVIRONMENTAL DOCTOR") + "\n")
-	sb.WriteString(" " + t.fg(t.Muted).Italic(true).Render("Cross-references installed toolchains against version pins in your scanned projects.") + "\n\n")
-
-	if m.doctorScanning {
-		sb.WriteString(fmt.Sprintf("  %s  %s\n", m.spinner.View(), t.fg(t.Subtext).Render("Auditing nvm, fnm, rustup, pyenv, rbenv, SDKMAN, asdf, mise...")))
-		return sb.String()
-	}
-
+func (m UIModel) doctorRows() []doctorRow {
 	var rows []doctorRow
-	var maxSize, grandTotal int64
 	for _, tc := range m.toolchains {
-		grandTotal += tc.Reclaimable
 		for _, v := range tc.UnusedVersions {
-			if v.Size > maxSize {
-				maxSize = v.Size
+			rows = append(rows, doctorRow{tc, v})
+		}
+	}
+	return rows
+}
+
+func (m UIModel) viewDoctorTab(w, sideW, h int) page {
+	t := m.theme
+	p := page{keys: []hint{{key: "↑↓", label: "Move"}, {key: "r", label: "Rescan"}, {key: "tab", label: "Next tab"}, {key: "T", label: "Theme"}}}
+	if m.doctorScanning {
+		p.main = []string{m.spinner.View() + " " + bold(t.Text, "Checking installed language versions"), "",
+			fg(t.Muted, "Looking at nvm, fnm, rustup, pyenv, rbenv, SDKMAN, asdf and mise")}
+		return p
+	}
+	all := m.doctorRows()
+	if len(all) == 0 {
+		p.main = []string{bold(t.Text, "No unused language versions"), "",
+			fg(t.Subtext, "Every version found is in use, or no version manager is installed.")}
+		return p
+	}
+
+	var total, biggest int64
+	byTool := map[string]share{}
+	colors := []string{"Node.js / JS Ecosystem", "Rust", "Python", "Ruby", "Java / JVM", "Go"}
+	for _, r := range all {
+		total += r.version.Size
+		biggest = max(biggest, r.version.Size)
+		color := ecosystemColor(r.tool.Name)
+		for _, known := range colors {
+			if strings.HasPrefix(known, strings.Fields(r.tool.Name + " ?")[0]) {
+				color = ecosystemColor(known)
 			}
-			rows = append(rows, doctorRow{
-				manager: tc.Manager,
-				name:    tc.Name,
-				version: v,
-				active:  tc.ActiveVersion,
-				reclaim: tc.Reclaimable,
-			})
 		}
+		byTool[r.tool.Name] = share{r.tool.Name, byTool[r.tool.Name].size + r.version.Size, color}
+	}
+	cursor := max(0, min(m.doctorCursor, len(all)-1))
+	focused := all[cursor]
+
+	rows, roomy := listRows(h)
+	lines := []string{spread(bold(t.Debris, engine.FormatBytes(total))+fg(t.Subtext, " in ")+bold(t.Text, plural(len(all), "unused version", "unused versions")),
+		fg(t.Muted, "No scanned project asks for these"), w)}
+	if roomy {
+		shares := topShares(byTool, 5, t.Muted)
+		lines = append(lines, "", shareBar(shares, w), t.shareLegend(shares, w), "")
+	} else {
+		lines = append(lines, "")
+	}
+	detail := m.versionDetail(focused, w)
+	if sideW > 0 {
+		p.side = append([]string{""}, m.versionDetail(focused, sideW-4)...)
+	} else if room := rows - len(detail) - 1; room >= 4 {
+		rows = room
+	} else {
+		detail = nil
 	}
 
-	if len(rows) == 0 {
-		sb.WriteString("  " + t.fg(t.Success).Render("All detected toolchains look active (or no version managers found).") + "\n")
-		return sb.String()
-	}
-
-	sb.WriteString(fmt.Sprintf("  Found %d unused version(s) across %d manager(s) • Reclaimable: %s\n\n",
-		len(rows), len(m.toolchains), t.bold(t.Warning).Render(engine.FormatBytes(grandTotal))))
-
-	visible := maxInt(6, m.effectiveHeight()-15)
-	cursor := m.doctorCursor
-	if cursor >= len(rows) {
-		cursor = len(rows) - 1
-	}
-	start := cursor - visible/2
-	if start < 0 {
-		start = 0
-	}
-	end := minInt(len(rows), start+visible)
-
+	nameW := min(36, max(14, w/3))
+	barW := max(4, w-nameW-28)
+	lines = append(lines, fg(t.Muted, "  "+fit("Version", nameW)+" "+fit("Tool", 10)+" "+fit("", barW)+fitLeft("Size", 11)))
+	start, end := window(cursor, len(all), rows)
 	for i := start; i < end; i++ {
-		r := rows[i]
-		isCursor := i == cursor
-		ptr := " "
-		if isCursor {
-			ptr = t.bold(t.Primary).Render("›")
+		r := all[i]
+		name := fg(t.Subtext, r.version.Name)
+		if i == cursor {
+			name = bold(t.Text, r.version.Name)
 		}
-		ratio := 0.0
-		if maxSize > 0 {
-			ratio = float64(r.version.Size) / float64(maxSize)
-		}
-		bar := renderBar(ratio, 10, t.Warning, t.BarTrack)
-		mgr := padRightVisual(t.fg(t.Accent).Render(r.manager), 8)
-		ver := padRightVisual(truncateRight(r.version.Name, 26), 26)
-		line := fmt.Sprintf(" %s %s %s %s %9s  %s",
-			ptr, mgr, ver, bar, engine.FormatBytes(r.version.Size), t.fg(t.Muted).Render(r.version.UninstallCmd))
-		if isCursor {
-			line = lipgloss.NewStyle().Background(t.Surface).Render(padRightVisual(line, w))
-		}
-		sb.WriteString(line + "\n")
+		row := " " + fit(name, nameW) + " " + fit(fg(byTool[r.tool.Name].color, r.tool.Name), 10) + " " +
+			sizeBar(r.version.Size, biggest, barW, t.Debris) + fitLeft(fg(t.Text, engine.FormatBytes(r.version.Size)), 11)
+		lines = append(lines, t.listRow(row, i == cursor, t.scrollMark(i-start, start, end-start, len(all)), w))
 	}
-
-	if cursor >= 0 && cursor < len(rows) {
-		r := rows[cursor]
-		var det strings.Builder
-		det.WriteString(t.bold(t.Text).Render(r.name+" ("+r.manager+")") + " — " + t.fg(t.Subtext).Render(r.version.Name) + "\n")
-		det.WriteString(t.fg(t.Muted).Render("Path    : ") + t.fg(t.Subtext).Render(r.version.Path) + "\n")
-		if r.active != "" {
-			det.WriteString(t.fg(t.Muted).Render("Active  : ") + t.fg(t.Success).Render(truncateRight(r.active, 60)) + "\n")
-		}
-		det.WriteString(t.fg(t.Muted).Render("Remove  : ") + t.fg(t.Accent).Render(r.version.UninstallCmd))
-		sb.WriteString("\n" + t.card(minInt(w, 94), t.BorderDim).Render(det.String()))
+	if sideW == 0 && detail != nil {
+		lines = append(append(lines, ""), detail...)
 	}
+	p.main = lines
+	p.tray = m.placeLine(cursor, len(all), focused.version.Path)
+	return p
+}
 
-	return sb.String()
+func (m UIModel) versionDetail(r doctorRow, w int) []string {
+	t := m.theme
+	out := []string{spread(bold(t.Text, fit1(r.version.Name, w-12)), fg(t.Muted, r.tool.Manager), w)}
+	add := func(label, value string) {
+		if value == "" {
+			return
+		}
+		out = append(out, "", fg(t.Muted, label))
+		for _, l := range wrap(value, w) {
+			out = append(out, fg(t.Subtext, l))
+		}
+	}
+	add("Default version", r.tool.ActiveVersion)
+	add("Used by your projects", strings.Join(r.tool.InUse, ", "))
+	out = append(out, "", fg(t.Muted, "To remove it, run"))
+	for _, l := range wrapCommand(r.version.UninstallCmd, w) {
+		out = append(out, fg(t.Primary, l))
+	}
+	return out
 }
