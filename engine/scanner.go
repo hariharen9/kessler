@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -242,7 +243,9 @@ func (s *Scanner) Scan(ctx context.Context, roots []string, opts ScanOptions, on
 							continue
 						}
 						targetFull := filepath.Clean(filepath.Join(cleaned, filepath.FromSlash(t.Path)))
-						skipSubtrees[targetFull] = struct{}{}
+						if targetApplies(t, targetFull) {
+							skipSubtrees[targetFull] = struct{}{}
+						}
 					}
 				}
 			}
@@ -331,6 +334,35 @@ func (s *Scanner) hasAnyGlobalTarget(entries []os.DirEntry) bool {
 	return false
 }
 
+// targetApplies checks the target's EachDirHas guard, if it has one, against the folder at path.
+func targetApplies(t RuleTarget, path string) bool {
+	if t.EachDirHas == "" {
+		return true
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return false
+	}
+	guarded := false
+	for _, e := range entries {
+		if e.Type().IsRegular() {
+			continue
+		}
+		if !e.IsDir() {
+			return false // a link could lead to source
+		}
+		files, err := os.ReadDir(filepath.Join(path, e.Name()))
+		if err != nil || !slices.ContainsFunc(files, func(f os.DirEntry) bool {
+			ok, _ := filepath.Match(t.EachDirHas, f.Name())
+			return ok && !f.IsDir()
+		}) {
+			return false
+		}
+		guarded = true
+	}
+	return guarded
+}
+
 type mergedCandidate struct {
 	target   RuleTarget
 	ruleName string
@@ -343,6 +375,10 @@ func (s *Scanner) collectCandidates(matches []matchedRuleInfo, includeGlobals bo
 	add := func(t RuleTarget, ruleName string) {
 		norm := NormalizeTargetPath(t.Path)
 		if existing, ok := byPath[norm]; ok {
+			if existing.target.EachDirHas == "" && t.EachDirHas != "" {
+				existing.target.EachDirHas = t.EachDirHas
+				byPath[norm] = existing
+			}
 			// When multiple rules match the same path, keep the more conservative tier.
 			if tierRank(t.Tier) > tierRank(existing.target.Tier) {
 				existing.target.Tier = t.Tier
@@ -436,6 +472,9 @@ func (s *Scanner) inspectProject(ctx context.Context, job scanJob) (Project, boo
 				continue
 			}
 			if !IsWithinRoot(job.path, targetPath) {
+				continue
+			}
+			if !targetApplies(target, targetPath) {
 				continue
 			}
 
@@ -858,6 +897,12 @@ func (s *Scanner) Explain(ctx context.Context, dir string) (*ExplainResult, erro
 			if !IsWithinRoot(absDir, tp) {
 				item.Status = "symlink-escape"
 				item.Reason = "resolves outside project root"
+				res.Targets = append(res.Targets, item)
+				continue
+			}
+			if !targetApplies(t, tp) {
+				item.Status = "not-generated"
+				item.Reason = "not every folder inside has a " + t.EachDirHas + " file, so this may be source"
 				res.Targets = append(res.Targets, item)
 				continue
 			}

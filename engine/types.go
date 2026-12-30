@@ -32,6 +32,9 @@ type RuleTarget struct {
 	Path     string   `yaml:"path"`
 	Tier     Tier     `yaml:"tier"`
 	Category Category `yaml:"category,omitempty"`
+	// EachDirHas guards names that can also hold source. The target only counts when every
+	// folder directly inside it contains a file matching this pattern.
+	EachDirHas string `yaml:"each_dir_has,omitempty"`
 }
 
 // Rule matches project directories via trigger files and defines cleanable targets.
@@ -105,7 +108,7 @@ type ExplainTarget struct {
 	Tier     Tier     `json:"tier"`
 	Category Category `json:"category"`
 	RuleName string   `json:"ruleName"`
-	Status   string   `json:"status"` // "cleanable", "danger-zone", "git-tracked", "git-unverified", "symlink-escape", "missing", "empty", "danger-content"
+	Status   string   `json:"status"` // "cleanable", "danger-zone", "not-generated", "git-tracked", "git-unverified", "symlink-escape", "missing", "empty", "danger-content"
 	Reason   string   `json:"reason,omitempty"`
 	Size     int64    `json:"size,omitempty"`
 }

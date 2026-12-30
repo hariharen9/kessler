@@ -111,3 +111,30 @@ func TestValidateConfigRejectsUnsafeTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestEachDirHasSurvivesOverrides(t *testing.T) {
+	guarded := RuleTarget{Path: "packages", Tier: TierSafe, EachDirHas: "*.nupkg"}
+	plain := RuleTarget{Path: "packages", Tier: TierDeep}
+	rule := func(name string, target RuleTarget) Rule {
+		return Rule{Name: name, Triggers: []string{"*.sln"}, Targets: []RuleTarget{target}}
+	}
+
+	merged := MergeConfigs(Config{Rules: []Rule{rule(".NET", guarded)}}, Config{Rules: []Rule{rule(".NET", plain)}})
+	if got := merged.Rules[0].Targets[0]; got.EachDirHas != "*.nupkg" || got.Tier != TierDeep {
+		t.Errorf("after a user override: %+v", got)
+	}
+
+	s := &Scanner{}
+	for _, order := range [][]RuleTarget{{guarded, plain}, {plain, guarded}} {
+		a, b := rule("a", order[0]), rule("b", order[1])
+		got := s.collectCandidates([]matchedRuleInfo{{rule: &a}, {rule: &b}}, false)
+		if len(got) != 1 || got[0].target.EachDirHas != "*.nupkg" {
+			t.Errorf("two rules on one path: %+v", got)
+		}
+	}
+
+	bad := Config{Rules: []Rule{rule("x", RuleTarget{Path: "p", Tier: TierSafe, EachDirHas: "[", Category: CategoryDeps})}}
+	if err := ValidateConfig(bad); err == nil {
+		t.Error("an invalid each_dir_has pattern was accepted")
+	}
+}

@@ -13,6 +13,9 @@
 # - deps:   Downloaded packages / virtualenvs (may require network to restore)
 # - build:  Compiled outputs / bundles / test reports
 # - temp:   OS junk / crash dumps / ephemeral files
+#
+# each_dir_has (optional, for names that can also hold source):
+#   the target only counts when every folder directly inside it contains a file matching this pattern
 
 schema_version: 2
 
@@ -308,6 +311,7 @@ rules:
       - path: "packages"
         tier: "safe"
         category: "deps"
+        each_dir_has: "*.nupkg" # NuGet leaves one in every package folder; source folders have none
 
   # ---------------------------------------------------------
   # ELIXIR

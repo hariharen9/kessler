@@ -207,3 +207,49 @@ func TestFilterProjectsAndExplain(t *testing.T) {
 		t.Fatalf("expected Explain to report matched rules")
 	}
 }
+
+// scanDotnet scans a solution folder outside git whose packages folder holds the given files.
+func scanDotnet(t *testing.T, files ...string) (root string, artifacts []string) {
+	t.Helper()
+	root = t.TempDir()
+	writeSizedFile(t, filepath.Join(root, "App.sln"), 10, time.Time{})
+	for _, f := range files {
+		writeSizedFile(t, filepath.Join(root, "packages", filepath.FromSlash(f)), 1000, time.Time{})
+	}
+	projects, err := loadTestScanner(t, nil).Scan(context.Background(), []string{root}, ScanOptions{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range projects {
+		for _, a := range p.Artifacts {
+			rel, _ := filepath.Rel(root, a.Path)
+			artifacts = append(artifacts, filepath.ToSlash(rel))
+		}
+	}
+	return root, artifacts
+}
+
+func TestDotnetPackagesFolderWithSourceIsKept(t *testing.T) {
+	root, got := scanDotnet(t, "web/index.ts", "web/package.json", "web/node_modules/x/i.js")
+	if len(got) != 1 || got[0] != "packages/web/node_modules" {
+		t.Errorf("offered %q, want only the node_modules of the project inside packages", got)
+	}
+	if status := explainStatus(t, root, "packages"); status != "not-generated" {
+		t.Errorf("Explain status = %q, want not-generated", status)
+	}
+}
+
+func TestDotnetNuGetPackagesFolderIsOffered(t *testing.T) {
+	_, got := scanDotnet(t, "repositories.config",
+		"Newtonsoft.Json.13.0.1/Newtonsoft.Json.13.0.1.nupkg", "Newtonsoft.Json.13.0.1/lib/net45/a.dll",
+		"NUnit.3.13.3/NUnit.3.13.3.nupkg")
+	if len(got) != 1 || got[0] != "packages" {
+		t.Errorf("offered %q, want packages", got)
+	}
+}
+
+func TestDotnetMixedPackagesFolderIsKept(t *testing.T) {
+	if _, got := scanDotnet(t, "NUnit.3.13.3/NUnit.3.13.3.nupkg", "mylib/lib.cs"); len(got) != 0 {
+		t.Errorf("offered %q, but packages/mylib is source", got)
+	}
+}

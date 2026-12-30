@@ -102,6 +102,9 @@ func validateTargets(scope string, targets []RuleTarget) error {
 				return fmt.Errorf("rule %q target %q has invalid glob: %w", scope, t.Path, err)
 			}
 		}
+		if _, err := filepath.Match(t.EachDirHas, "test"); err != nil {
+			return fmt.Errorf("rule %q target %q has invalid each_dir_has %q: %w", scope, t.Path, t.EachDirHas, err)
+		}
 	}
 	return nil
 }
@@ -232,6 +235,9 @@ func mergeTargetSlices(base, overlay []RuleTarget, overlayWins bool) []RuleTarge
 				found = true
 				if b.Tier == TierDanger {
 					break // Never downgrade danger
+				}
+				if b.EachDirHas == "" { // an override may add this guard, never remove it
+					out[i].EachDirHas = ov.EachDirHas
 				}
 				if overlayWins {
 					out[i].Tier = ov.Tier
