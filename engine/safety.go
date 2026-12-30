@@ -7,10 +7,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hariharen9/kessler/internal/platform"
 )
 
 // NormalizeTargetPath cleans a rule target path into forward-slash relative form.
@@ -93,40 +96,31 @@ func IsWithinRoot(root, target string) bool {
 		return false
 	}
 
-	// Symlink check: if target itself is a symlink, block if it resolves outside root.
-	linfo, err := os.Lstat(absTarget)
-	if err != nil {
+	if _, err := os.Lstat(absTarget); err != nil {
 		// If it doesn't exist, lexical check already passed.
 		return os.IsNotExist(err)
 	}
-	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
+	// Follow every link in the path, including the target itself and Windows junctions.
+	resolvedTarget, err := resolveLinks(absTarget)
+	if err != nil {
+		// Broken symlink inside project root is not an escape.
+		return true
+	}
+	resolvedRoot, err := resolveLinks(absRoot)
 	if err != nil {
 		resolvedRoot = absRoot
 	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
-		resolvedTarget, err := filepath.EvalSymlinks(absTarget)
-		if err != nil {
-			// Broken symlink inside project root is not an escape.
-			return true
-		}
-		rrel, err := filepath.Rel(resolvedRoot, resolvedTarget)
-		if err != nil || rrel == "." || rrel == ".." || strings.HasPrefix(rrel, ".."+string(filepath.Separator)) {
-			return false
-		}
-		return true
-	}
-
-	// Resolve parent directory symlinks too (catches symlinked intermediate dirs).
-	resolvedParent, err := filepath.EvalSymlinks(filepath.Dir(absTarget))
-	if err != nil {
-		return true
-	}
-	resolvedTarget := filepath.Join(resolvedParent, filepath.Base(absTarget))
 	rrel, err := filepath.Rel(resolvedRoot, resolvedTarget)
-	if err != nil || rrel == "." || rrel == ".." || strings.HasPrefix(rrel, ".."+string(filepath.Separator)) {
-		return false
+	return err == nil && rrel != "." && rrel != ".." && !strings.HasPrefix(rrel, ".."+string(filepath.Separator))
+}
+
+// resolveLinks falls back to EvalSymlinks because some Windows drives, such as RAM disks, cannot
+// report a file's real path.
+func resolveLinks(path string) (string, error) {
+	if real, err := platform.RealPath(path); err == nil {
+		return real, nil
 	}
-	return true
+	return filepath.EvalSymlinks(path)
 }
 
 // HasImmediateDangerContent inspects a directory's immediate children for sensitive
@@ -185,12 +179,18 @@ func isSecretDangerFile(name string, dangerZone []string) bool {
 // --- Batched Git Safety Cache ---
 
 type gitRepoData struct {
-	once          sync.Once
-	trackedFiles  map[string]struct{} // repo-relative slash paths
-	trackedDirs   map[string]struct{} // all ancestor dirs of tracked files
-	ignoredDirs   []string            // repo-relative slash dir paths (no trailing slash)
-	lastCommit    time.Time
-	hasGitCommand bool
+	once        sync.Once
+	verified    bool                // git successfully listed the tracked files
+	tracked     map[string][]string // lowercased path -> actual spellings of tracked files and their ancestor dirs
+	ignoredDirs []string            // repo-relative slash dir paths (no trailing slash)
+	lastCommit  time.Time
+}
+
+func (d *gitRepoData) addTracked(rel string) {
+	key := strings.ToLower(rel)
+	if !slices.Contains(d.tracked[key], rel) {
+		d.tracked[key] = append(d.tracked[key], rel)
+	}
 }
 
 // GitSafetyCache resolves git repository roots and caches tracked/ignored file metadata
@@ -199,7 +199,8 @@ type gitRepoData struct {
 type GitSafetyCache struct {
 	rootMu   sync.RWMutex
 	dirToGit map[string]string // dir -> repoRoot ("" if not in git repo)
-	repos    sync.Map          // repoRoot -> *gitRepoData
+	repos    sync.Map          // real path of repoRoot -> *gitRepoData
+	real     sync.Map          // dir -> its real path
 }
 
 // NewGitSafetyCache creates an empty cache.
@@ -256,42 +257,52 @@ func (g *GitSafetyCache) FindRepoRoot(dir string) string {
 	return found
 }
 
+// realPath follows every link in dir. It returns dir itself when that is not possible.
+func (g *GitSafetyCache) realPath(dir string) string {
+	if real, ok := g.real.Load(dir); ok {
+		return real.(string)
+	}
+	real := dir
+	if abs, err := filepath.Abs(dir); err == nil { // "." would otherwise stay "." on Unix
+		if resolved, err := platform.RealPath(abs); err == nil {
+			real = resolved
+		}
+	}
+	g.real.Store(dir, real)
+	return real
+}
+
 func (g *GitSafetyCache) loadRepo(ctx context.Context, repoRoot string) *gitRepoData {
-	val, _ := g.repos.LoadOrStore(repoRoot, &gitRepoData{})
+	val, _ := g.repos.LoadOrStore(g.realPath(repoRoot), &gitRepoData{})
 	data := val.(*gitRepoData)
 	data.once.Do(func() {
-		data.trackedFiles = make(map[string]struct{})
-		data.trackedDirs = make(map[string]struct{})
-
-		if _, err := exec.LookPath("git"); err != nil {
-			return
-		}
-		data.hasGitCommand = true
+		data.tracked = make(map[string][]string)
 
 		// 1. Batched tracked files query (-z handles spaces and non-ASCII filenames safely)
 		trackedOut, err := runGit(ctx, repoRoot, "ls-files", "-z")
-		if err == nil && len(trackedOut) > 0 {
-			for _, raw := range bytes.Split(trackedOut, []byte{0}) {
-				if len(raw) == 0 {
-					continue
+		if err != nil {
+			// SAFETY: git is missing, refused to run, or timed out. Leave the repo
+			// unverified so nothing inside it is offered for cleaning.
+			return
+		}
+		data.verified = true
+		for _, raw := range bytes.Split(trackedOut, []byte{0}) {
+			if len(raw) == 0 {
+				continue
+			}
+			rel := NormalizeTargetPath(string(raw))
+			if rel == "" {
+				continue
+			}
+			data.addTracked(rel)
+			// Record every parent directory for O(1) directory tracking checks
+			for idx := strings.IndexByte(rel, '/'); idx != -1; {
+				data.addTracked(rel[:idx])
+				next := strings.IndexByte(rel[idx+1:], '/')
+				if next == -1 {
+					break
 				}
-				rel := NormalizeTargetPath(string(raw))
-				if rel == "" {
-					continue
-				}
-				data.trackedFiles[rel] = struct{}{}
-				// Record every parent directory for O(1) directory tracking checks
-				for idx := strings.IndexByte(rel, '/'); idx != -1; {
-					parent := rel[:idx]
-					if _, exists := data.trackedDirs[parent]; !exists {
-						data.trackedDirs[parent] = struct{}{}
-					}
-					next := strings.IndexByte(rel[idx+1:], '/')
-					if next == -1 {
-						break
-					}
-					idx += 1 + next
-				}
+				idx += 1 + next
 			}
 		}
 
@@ -325,15 +336,39 @@ func (g *GitSafetyCache) loadRepo(ctx context.Context, repoRoot string) *gitRepo
 	return data
 }
 
+// CanVerify reports whether git could list the tracked files of the repository enclosing
+// projectRoot. It is true outside a repository, where there is nothing to verify.
+func (g *GitSafetyCache) CanVerify(ctx context.Context, projectRoot string) bool {
+	for _, dir := range []string{projectRoot, g.realPath(projectRoot)} {
+		if repoRoot := g.FindRepoRoot(dir); repoRoot != "" && !g.loadRepo(ctx, repoRoot).verified {
+			return false
+		}
+	}
+	return true
+}
+
 // IsTracked reports whether targetPath (file or directory) is tracked or contains any tracked file.
+// It fails closed: when git cannot answer for the enclosing repository, everything counts as tracked.
+//
+// A project opened through a link can belong to a repository that is only visible from its real
+// path, so both paths are checked.
 func (g *GitSafetyCache) IsTracked(ctx context.Context, projectRoot, targetPath string) bool {
+	if g.isTrackedAt(ctx, projectRoot, targetPath) {
+		return true
+	}
+	// Only the parent is resolved: git tracks a link itself, not what it leads to.
+	realTarget := filepath.Join(g.realPath(filepath.Dir(targetPath)), filepath.Base(targetPath))
+	return g.isTrackedAt(ctx, g.realPath(projectRoot), realTarget)
+}
+
+func (g *GitSafetyCache) isTrackedAt(ctx context.Context, projectRoot, targetPath string) bool {
 	repoRoot := g.FindRepoRoot(projectRoot)
 	if repoRoot == "" {
 		return false
 	}
 	repo := g.loadRepo(ctx, repoRoot)
-	if !repo.hasGitCommand {
-		return false
+	if !repo.verified {
+		return true
 	}
 
 	absTarget, err := filepath.Abs(targetPath)
@@ -346,15 +381,29 @@ func (g *GitSafetyCache) IsTracked(ctx context.Context, projectRoot, targetPath 
 	}
 	norm := NormalizeTargetPath(rel)
 	if norm == "" || norm == "." {
-		return len(repo.trackedFiles) > 0
+		return len(repo.tracked) > 0
 	}
-	if _, ok := repo.trackedFiles[norm]; ok {
+	spellings := repo.tracked[strings.ToLower(norm)]
+	if slices.Contains(spellings, norm) {
 		return true
 	}
-	if _, ok := repo.trackedDirs[norm]; ok {
-		return true
+	// A rule's "vendor" also opens a tracked "Vendor/" on case-insensitive filesystems,
+	// so ask the filesystem whether both spellings are the same entry.
+	for _, spelling := range spellings {
+		if sameFile(absTarget, filepath.Join(repoRoot, filepath.FromSlash(spelling))) {
+			return true
+		}
 	}
 	return false
+}
+
+func sameFile(a, b string) bool {
+	ai, err := os.Lstat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Lstat(b)
+	return err == nil && os.SameFile(ai, bi)
 }
 
 // IgnoredDirsInProject returns direct or nested gitignored directories belonging to projectRoot
@@ -365,7 +414,7 @@ func (g *GitSafetyCache) IgnoredDirsInProject(ctx context.Context, projectRoot s
 		return nil
 	}
 	repo := g.loadRepo(ctx, repoRoot)
-	if !repo.hasGitCommand || len(repo.ignoredDirs) == 0 {
+	if len(repo.ignoredDirs) == 0 {
 		return nil
 	}
 
@@ -412,8 +461,12 @@ func runGit(parent context.Context, dir string, args ...string) ([]byte, error) 
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 
+	return gitCommand(ctx, dir, args...).Output()
+}
+
+func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
-	return cmd.Output()
+	return cmd
 }

@@ -5,7 +5,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 )
 
 func TestIsDangerZone(t *testing.T) {
@@ -143,5 +145,166 @@ func TestGitSafetyCacheBatched(t *testing.T) {
 	}
 	if cache.LastCommitTime(ctx, repo).IsZero() {
 		t.Fatalf("expected non-zero LastCommitTime")
+	}
+}
+
+// newGoRepoWithVendor commits a Go module whose vendorName directory holds tracked source.
+func newGoRepoWithVendor(t *testing.T, vendorName string) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	repo := t.TempDir()
+	writeSizedFile(t, filepath.Join(repo, "go.mod"), 10, time.Time{})
+	writeSizedFile(t, filepath.Join(repo, vendorName, "lib.go"), 100, time.Time{})
+	for _, args := range [][]string{
+		{"init"},
+		{"add", "-A"},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %s (%v)", args, out, err)
+		}
+	}
+	return repo
+}
+
+func scanArtifacts(t *testing.T, root string) []string {
+	t.Helper()
+	projects, err := loadTestScanner(t, nil).Scan(context.Background(), []string{root}, ScanOptions{}, nil)
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	var rels []string
+	for _, p := range projects {
+		for _, a := range p.Artifacts {
+			rels = append(rels, a.RelPath)
+		}
+	}
+	return rels
+}
+
+func explainStatus(t *testing.T, dir, target string) string {
+	t.Helper()
+	res, err := loadTestScanner(t, nil).Explain(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("Explain failed: %v", err)
+	}
+	for _, et := range res.Targets {
+		if et.Path == target {
+			return et.Status
+		}
+	}
+	t.Fatalf("target %q not reported by Explain: %+v", target, res.Targets)
+	return ""
+}
+
+func TestScanProtectsRepoWhenGitCommandFails(t *testing.T) {
+	repo := newGoRepoWithVendor(t, "vendor")
+	if err := os.WriteFile(filepath.Join(repo, ".git", "index"), []byte("not a git index"), 0o644); err != nil {
+		t.Fatalf("corrupt index: %v", err)
+	}
+
+	if got := scanArtifacts(t, repo); len(got) != 0 {
+		t.Fatalf("git could not list tracked files, but scan offered %v for cleaning", got)
+	}
+	if got := explainStatus(t, repo, "vendor"); got != "git-unverified" {
+		t.Fatalf("Explain status = %q, want git-unverified", got)
+	}
+}
+
+func TestScanProtectsRepoWhenGitIsNotInstalled(t *testing.T) {
+	repo := newGoRepoWithVendor(t, "vendor")
+	t.Setenv("PATH", "")
+
+	if got := scanArtifacts(t, repo); len(got) != 0 {
+		t.Fatalf("git is unavailable, but scan offered %v from inside a repository", got)
+	}
+}
+
+func TestScanProtectsTrackedDirSpelledInDifferentCase(t *testing.T) {
+	repo := newGoRepoWithVendor(t, "Vendor")
+	if _, err := os.Stat(filepath.Join(repo, "vendor")); err != nil {
+		t.Skip("filesystem is case-sensitive")
+	}
+
+	if got := scanArtifacts(t, repo); len(got) != 0 {
+		t.Fatalf("Vendor/ is tracked, but scan offered %v for cleaning", got)
+	}
+	if got := explainStatus(t, repo, "vendor"); got != "git-tracked" {
+		t.Fatalf("Explain status = %q, want git-tracked", got)
+	}
+}
+
+func TestScanStillCleansUntrackedDirBesideDifferentCaseTrackedDir(t *testing.T) {
+	repo := newGoRepoWithVendor(t, "Vendor")
+	if _, err := os.Stat(filepath.Join(repo, "vendor")); err == nil {
+		t.Skip("filesystem is case-insensitive")
+	}
+	writeSizedFile(t, filepath.Join(repo, "vendor", "junk.go"), 50, time.Time{})
+
+	if got := scanArtifacts(t, repo); len(got) != 1 || got[0] != "vendor" {
+		t.Fatalf("expected only the untracked vendor/ to be cleanable, got %v", got)
+	}
+}
+
+// linkDir makes link lead to target: a junction on Windows, which needs no special rights, and a
+// symlink elsewhere.
+func linkDir(t *testing.T, link, target string) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v %s", err, out)
+	}
+}
+
+func TestIsWithinRootBlocksLinkEscape(t *testing.T) {
+	proj, outside := t.TempDir(), t.TempDir()
+	for _, dir := range []string{filepath.Join(outside, "cache"), filepath.Join(proj, "real", "cache")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkDir(t, filepath.Join(proj, ".yarn"), outside)
+	linkDir(t, filepath.Join(proj, "inner"), filepath.Join(proj, "real"))
+
+	if IsWithinRoot(proj, filepath.Join(proj, ".yarn")) {
+		t.Error("a link to a folder outside the project was accepted")
+	}
+	if IsWithinRoot(proj, filepath.Join(proj, ".yarn", "cache")) {
+		t.Error("a folder reached through a link out of the project was accepted")
+	}
+	if !IsWithinRoot(proj, filepath.Join(proj, "inner", "cache")) {
+		t.Error("a link that stays inside the project was refused")
+	}
+}
+
+// The project is opened through a link, so none of the folders above it holds the .git.
+func TestScanProtectsTrackedFilesReachedThroughLink(t *testing.T) {
+	repo := newGoRepoWithVendor(t, filepath.Join("sub", "app", "vendor"))
+	writeSizedFile(t, filepath.Join(repo, "sub", "app", "go.mod"), 10, time.Time{})
+	work := filepath.Join(t.TempDir(), "work")
+	linkDir(t, work, filepath.Join(repo, "sub"))
+	app := filepath.Join(work, "app")
+
+	if got := scanArtifacts(t, app); len(got) != 0 {
+		t.Errorf("vendor is tracked, but scan offered %v", got)
+	}
+	if got := explainStatus(t, app, "vendor"); got != "git-tracked" {
+		t.Errorf("Explain status = %q, want git-tracked", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(repo, ".git", "index"), []byte("not a git index"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := explainStatus(t, app, "vendor"); got != "git-unverified" {
+		t.Errorf("with a broken repository, Explain status = %q, want git-unverified", got)
 	}
 }

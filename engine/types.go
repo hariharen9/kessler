@@ -105,7 +105,7 @@ type ExplainTarget struct {
 	Tier     Tier     `json:"tier"`
 	Category Category `json:"category"`
 	RuleName string   `json:"ruleName"`
-	Status   string   `json:"status"` // "cleanable", "danger-zone", "git-tracked", "symlink-escape", "missing", "empty", "danger-content"
+	Status   string   `json:"status"` // "cleanable", "danger-zone", "git-tracked", "git-unverified", "symlink-escape", "missing", "empty", "danger-content"
 	Reason   string   `json:"reason,omitempty"`
 	Size     int64    `json:"size,omitempty"`
 }

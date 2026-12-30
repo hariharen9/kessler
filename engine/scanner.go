@@ -861,6 +861,12 @@ func (s *Scanner) Explain(ctx context.Context, dir string) (*ExplainResult, erro
 				res.Targets = append(res.Targets, item)
 				continue
 			}
+			if !s.gitCache.CanVerify(ctx, absDir) {
+				item.Status = "git-unverified"
+				item.Reason = "git could not list tracked files; run 'git status' here to see why"
+				res.Targets = append(res.Targets, item)
+				continue
+			}
 			if s.gitCache.IsTracked(ctx, absDir, tp) {
 				item.Status = "git-tracked"
 				item.Reason = "contains files tracked by git"
