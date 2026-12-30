@@ -179,6 +179,7 @@ func isSecretDangerFile(name string, dangerZone []string) bool {
 // --- Batched Git Safety Cache ---
 
 type gitRepoData struct {
+	root        string // as first seen, for messages
 	once        sync.Once
 	verified    bool                // git successfully listed the tracked files
 	tracked     map[string][]string // lowercased path -> actual spellings of tracked files and their ancestor dirs
@@ -273,7 +274,7 @@ func (g *GitSafetyCache) realPath(dir string) string {
 }
 
 func (g *GitSafetyCache) loadRepo(ctx context.Context, repoRoot string) *gitRepoData {
-	val, _ := g.repos.LoadOrStore(g.realPath(repoRoot), &gitRepoData{})
+	val, _ := g.repos.LoadOrStore(g.realPath(repoRoot), &gitRepoData{root: repoRoot})
 	data := val.(*gitRepoData)
 	data.once.Do(func() {
 		data.tracked = make(map[string][]string)
@@ -345,6 +346,19 @@ func (g *GitSafetyCache) CanVerify(ctx context.Context, projectRoot string) bool
 		}
 	}
 	return true
+}
+
+// UnverifiedRepos lists the repositories whose tracked files git could not list, sorted.
+func (g *GitSafetyCache) UnverifiedRepos() []string {
+	var roots []string
+	g.repos.Range(func(_, data any) bool {
+		if repo := data.(*gitRepoData); !repo.verified {
+			roots = append(roots, repo.root)
+		}
+		return true
+	})
+	slices.Sort(roots)
+	return roots
 }
 
 // IsTracked reports whether targetPath (file or directory) is tracked or contains any tracked file.
@@ -468,5 +482,6 @@ func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	platform.HideWindow(cmd)
 	return cmd
 }

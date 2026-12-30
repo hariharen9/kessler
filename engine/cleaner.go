@@ -31,6 +31,7 @@ type CleanRequest struct {
 	AllowActive     bool
 	DangerZone      []string
 	ProcessSnapshot *ProcessSnapshot
+	Trash           func(absPath string) error // used by CleanModeTrash; nil means platform.MoveToTrash
 	OnProgress      func(done, total int, item CleanItem, res ItemResult)
 }
 
@@ -73,6 +74,10 @@ func Clean(ctx context.Context, req CleanRequest) CleanResult {
 	if mode == "" {
 		mode = CleanModeTrash
 	}
+	trash := req.Trash
+	if trash == nil {
+		trash = platform.MoveToTrash
+	}
 	dangerZone := unionStrings(req.DangerZone, HardcodedDangerZone)
 
 	snap := req.ProcessSnapshot
@@ -108,7 +113,7 @@ func Clean(ctx context.Context, req CleanRequest) CleanResult {
 			continue
 		}
 
-		res := cleanSingleItem(item, mode, req.DryRun, req.AllowActive, dangerZone, result.BlockedProjects)
+		res := cleanSingleItem(item, mode, trash, req.DryRun, req.AllowActive, dangerZone, result.BlockedProjects)
 		result.Items = append(result.Items, res)
 
 		switch res.Status {
@@ -130,7 +135,7 @@ func Clean(ctx context.Context, req CleanRequest) CleanResult {
 	return result
 }
 
-func cleanSingleItem(item CleanItem, mode CleanMode, dryRun, allowActive bool, dangerZone []string, blockedProjects map[string][]ActiveProcess) ItemResult {
+func cleanSingleItem(item CleanItem, mode CleanMode, trash func(string) error, dryRun, allowActive bool, dangerZone []string, blockedProjects map[string][]ActiveProcess) ItemResult {
 	art := item.Artifact
 	if art.Tier == TierDanger {
 		return ItemResult{Item: item, Status: StatusBlocked, Reason: "danger-tier artifact"}
@@ -173,7 +178,7 @@ func cleanSingleItem(item CleanItem, mode CleanMode, dryRun, allowActive bool, d
 	if mode == CleanModePermanent {
 		delErr = os.RemoveAll(absPath)
 	} else {
-		delErr = platform.MoveToTrash(absPath)
+		delErr = trash(absPath)
 	}
 	if delErr != nil {
 		return ItemResult{Item: item, Status: StatusFailed, Reason: delErr.Error(), Err: delErr}

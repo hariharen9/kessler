@@ -250,6 +250,22 @@ func TestScanStillCleansUntrackedDirBesideDifferentCaseTrackedDir(t *testing.T) 
 	}
 }
 
+func TestScannerReportsUnverifiedRepos(t *testing.T) {
+	broken := newGoRepoWithVendor(t, "vendor")
+	if err := os.WriteFile(filepath.Join(broken, ".git", "index"), []byte("not a git index"), 0o644); err != nil {
+		t.Fatalf("corrupt index: %v", err)
+	}
+	healthy := newGoRepoWithVendor(t, "vendor")
+
+	scanner := loadTestScanner(t, nil)
+	if _, err := scanner.Scan(context.Background(), []string{broken, healthy}, ScanOptions{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := scanner.UnverifiedRepos(); len(got) != 1 || got[0] != broken {
+		t.Fatalf("UnverifiedRepos = %q, want only %q", got, broken)
+	}
+}
+
 // linkDir makes link lead to target: a junction on Windows, which needs no special rights, and a
 // symlink elsewhere.
 func linkDir(t *testing.T, link, target string) {

@@ -55,30 +55,7 @@ without ever touching your source code.
 Run without a subcommand to launch the interactive TUI dashboard.
 Custom config and rules live in ` + platform.ConfigDir(),
 	Args: cobra.ArbitraryArgs,
-	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		cfg, _, err := config.Load(configPathFlag)
-		if err != nil {
-			return fmt.Errorf("failed to load config: %w", err)
-		}
-		userConfig = cfg
-
-		if !cmd.Flags().Changed("deep") && cfg.Deep {
-			deep = cfg.Deep
-		}
-		if !cmd.Flags().Changed("include-global-targets") && cfg.IncludeGlobalTargets {
-			includeGlobalTargets = cfg.IncludeGlobalTargets
-		}
-		if len(cfg.Excludes) > 0 {
-			excludes = append(append([]string(nil), cfg.Excludes...), excludes...)
-		}
-		if themeFlag != "" {
-			userConfig.Theme = themeFlag
-		}
-
-		loadCommunityRules()
-		loadUserRules()
-		return nil
-	},
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error { return loadSettings(cmd) },
 	RunE: func(cmd *cobra.Command, args []string) error {
 		scanPaths := resolveScanPaths(args)
 
@@ -116,6 +93,32 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&themeFlag, "theme", "", "TUI color theme (nebula, nord, dracula, catppuccin, tokyo)")
 }
 
+// loadSettings reads config.yaml and the rule files, letting command-line flags win.
+func loadSettings(cmd *cobra.Command) error {
+	cfg, _, err := config.Load(configPathFlag)
+	if err != nil {
+		return fmt.Errorf("failed to load config: %w", err)
+	}
+	userConfig = cfg
+
+	if !cmd.Flags().Changed("deep") && cfg.Deep {
+		deep = cfg.Deep
+	}
+	if !cmd.Flags().Changed("include-global-targets") && cfg.IncludeGlobalTargets {
+		includeGlobalTargets = cfg.IncludeGlobalTargets
+	}
+	if len(cfg.Excludes) > 0 {
+		excludes = append(append([]string(nil), cfg.Excludes...), excludes...)
+	}
+	if themeFlag != "" {
+		userConfig.Theme = themeFlag
+	}
+
+	loadCommunityRules()
+	loadUserRules()
+	return nil
+}
+
 func resolveScanPaths(args []string) []string {
 	if len(args) > 0 {
 		return args
@@ -148,6 +151,7 @@ func newScanner() (*engine.Scanner, error) {
 
 // Execute runs the root Cobra command and handles custom exit codes cleanly.
 func Execute() {
+	prepareConsole(os.Args[1:])
 	if err := rootCmd.Execute(); err != nil {
 		var exitErr ExitCodeError
 		if errors.As(err, &exitErr) {

@@ -34,6 +34,7 @@ Over time, it gets clogged with `node_modules`, `targets`, stray `build/` folder
 - 🤖 **Background Daemon:** Runs silently to automatically sweep stale debris over 1GB weekly.
 - 🌐 **Community Rules:** Dynamically updates and merges crowd-sourced cleanup rules via `kessler rules update`.
 - 📜 **Scan History:** Tracks previous sweeps and total space freed to monitor your disk's health over time.
+- 🖱️ **Right-Click Cleaning (Windows):** Review and clean a folder straight from File Explorer via `kessler context-menu --install`.
 - 🤖 **CI / Scripting Mode:** Non-interactive `scan` and `clean` subcommands with JSON output, dry-run, and filtering.
 - 🎨 **Beautiful TUI & Telemetry:** An interactive Charmbracelet dashboard with 4 tabbed views and live "Orbital Telemetry".
 
@@ -172,6 +173,22 @@ kessler daemon --status                          # Show current schedule status
 kessler daemon --stop                            # Uninstall the daemon
 ```
 
+#### `kessler context-menu` (Windows)
+
+Adds **Clean with Kessler** to File Explorer's right-click menu, for folders and for the empty space inside an open folder. A small dialog lists what would go, and nothing is removed until you confirm.
+
+```bash
+kessler context-menu --install                   # Add the entry, or repair it after moving Kessler
+kessler context-menu --status                    # Show whether it is installed
+kessler context-menu --uninstall                 # Remove it (do this before removing Kessler)
+```
+
+- On Windows 11 the entry is under **Show more options** (`Shift+F10`). It is added for your user only and needs no administrator rights.
+- Items go to the Recycle Bin. Windows asks first if something is too big for it.
+- Builds and binaries are left out unless you tick the box. **Details** opens the dashboard on that folder.
+- It refuses whole drives, Windows and installed apps, your home folder itself, tool folders such as `.vscode`, and anything inside `node_modules`.
+- Before Windows 11 24H2, a console window may flash briefly when the dialog opens.
+
 #### `kessler rules update`
 
 Fetch the latest community-provided project cleanup rules from GitHub and merge them locally.
@@ -249,6 +266,15 @@ rules:
       - path: "out_binaries"
         tier: "deep"
 ```
+
+If a folder name can also hold source code, add `each_dir_has`. The target then only counts when every folder directly inside it contains a matching file:
+
+```yaml
+      - path: "packages"
+        tier: "safe"
+        each_dir_has: "*.nupkg"   # only NuGet's own packages folder
+```
+
 Your custom rules will automatically merge with the default rules engine and the community rules.
 
 ### Community Rules

@@ -76,3 +76,28 @@ func TestCleanSafetyAndExecution(t *testing.T) {
 		t.Fatalf("expected .env to remain intact!")
 	}
 }
+
+func TestCleanUsesTrashHook(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "node_modules")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []string
+	res := Clean(context.Background(), CleanRequest{
+		Items:       []CleanItem{{ProjectRoot: root, Artifact: Artifact{Path: target, RelPath: "node_modules", Size: 7, Tier: TierSafe}}},
+		AllowActive: true,
+		Trash:       func(path string) error { got = append(got, path); return nil },
+	})
+
+	if len(got) != 1 || got[0] != target {
+		t.Errorf("hook received %q, want only %q", got, target)
+	}
+	if res.CleanedCount != 1 || res.FreedSpace != 7 {
+		t.Errorf("result = %+v", res)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Errorf("the hook replaces the real trash, but the folder is gone: %v", err)
+	}
+}

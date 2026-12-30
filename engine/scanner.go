@@ -297,6 +297,14 @@ func (s *Scanner) Scan(ctx context.Context, roots []string, opts ScanOptions, on
 	return projects, lastErr
 }
 
+// UnverifiedRepos lists the repositories the last Scan left alone because git could not check them.
+func (s *Scanner) UnverifiedRepos() []string {
+	if s.gitCache == nil {
+		return nil
+	}
+	return s.gitCache.UnverifiedRepos()
+}
+
 func (s *Scanner) isExcluded(fullPath, baseName string) bool {
 	for _, pattern := range s.Exclusions {
 		if pattern == "" {
