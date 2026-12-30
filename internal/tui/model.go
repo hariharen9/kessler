@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -44,13 +45,13 @@ const (
 func (s SortMode) Label() string {
 	switch s {
 	case SortName:
-		return "Name"
+		return "By name"
 	case SortAge:
-		return "Age"
+		return "Oldest"
 	case SortType:
-		return "Ecosystem"
+		return "By type"
 	default:
-		return "Size"
+		return "Largest"
 	}
 }
 
@@ -87,6 +88,7 @@ type UIModel struct {
 	cancelScan context.CancelFunc
 
 	theme   Theme
+	frame   int // counts spinner ticks, to move the full-screen animations
 	spinner spinner.Model
 	search  textinput.Model
 
@@ -103,6 +105,7 @@ type UIModel struct {
 	categoryFilter       engine.Category // "" means all
 	staleDays            int
 	editor               string
+	editorName           func() string // looked up once, on first use
 	rulesData            []byte
 	communityRulesData   []byte
 	userRulesData        []byte
@@ -120,6 +123,8 @@ type UIModel struct {
 	showPreviewModal bool
 	previewCursor    int
 	showHelpModal    bool
+	helpScroll       int
+	tree             *fileTree
 
 	// Telemetry (cached off View())
 	diskInfo       platform.DiskInfo
@@ -264,21 +269,20 @@ func InitialModel(opts Options) UIModel {
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
-	sp.Style = lipgloss.NewStyle().Foreground(theme.Primary)
 
 	ti := textinput.New()
-	ti.Placeholder = "Filter projects... (/ to search, esc to clear)"
+	ti.Prompt = ""
+	ti.Placeholder = "Name, path or type"
 	ti.CharLimit = 128
-	ti.Width = 42
+	ti.Width = 32
 
 	paths := opts.ScanPaths
 	if len(paths) == 0 {
 		paths = []string{"."}
 	}
 
-	return UIModel{
+	m := UIModel{
 		ctx:                  parent,
-		theme:                theme,
 		spinner:              sp,
 		search:               ti,
 		state:                stateScanning,
@@ -299,7 +303,31 @@ func InitialModel(opts Options) UIModel {
 		activeProjects:       make(map[string][]engine.ActiveProcess),
 		history:              engine.LoadHistory(),
 		scanQuoteIndex:       rand.Intn(len(spaceQuotes)),
+		tree:                 &fileTree{},
+		editorName: sync.OnceValue(func() string {
+			if name, ok := platform.DetectEditor(opts.Editor); ok {
+				if full, known := editorNames[strings.ToLower(name)]; known {
+					return full
+				}
+				return filepath.Base(name)
+			}
+			return "an editor (none found)"
+		}),
 	}
+	m.setTheme(theme)
+	return m
+}
+
+var editorNames = map[string]string{
+	"cursor": "Cursor", "code": "VS Code", "zed": "Zed", "windsurf": "Windsurf", "codium": "VSCodium", "subl": "Sublime Text",
+}
+
+func (m *UIModel) setTheme(t Theme) {
+	m.theme = t
+	m.spinner.Style = lipgloss.NewStyle().Foreground(t.Primary)
+	m.search.TextStyle = lipgloss.NewStyle().Foreground(t.Text)
+	m.search.PlaceholderStyle = lipgloss.NewStyle().Foreground(t.Muted)
+	m.search.Cursor.Style = lipgloss.NewStyle().Foreground(t.Primary)
 }
 
 func (m UIModel) Init() tea.Cmd {
@@ -473,7 +501,7 @@ func (m UIModel) getFilteredProjects() []engine.Project {
 			size += a.Size
 		}
 		if query != "" {
-			name := strings.ToLower(projectDisplayName(p))
+			name := strings.ToLower(engine.SmartProjectName(p, nil))
 			typ := strings.ToLower(strings.Join(p.Types, " "))
 			pathL := strings.ToLower(p.Path)
 			if !strings.Contains(name, query) && !strings.Contains(typ, query) && !strings.Contains(pathL, query) {
@@ -489,7 +517,7 @@ func (m UIModel) getFilteredProjects() []engine.Project {
 	switch m.sortMode {
 	case SortName:
 		sort.Slice(out, func(i, j int) bool {
-			return strings.ToLower(projectDisplayName(out[i])) < strings.ToLower(projectDisplayName(out[j]))
+			return strings.ToLower(engine.SmartProjectName(out[i], nil)) < strings.ToLower(engine.SmartProjectName(out[j], nil))
 		})
 	case SortAge:
 		sort.Slice(out, func(i, j int) bool {
@@ -553,7 +581,7 @@ func (m *UIModel) startCleaning(permanent bool) tea.Cmd {
 	items, _ := m.selectedItems()
 	if len(items) == 0 {
 		m.state = stateResults
-		return m.showToast("No artifacts selected", true)
+		return m.showToast("Nothing is picked", true)
 	}
 	m.permanent = permanent
 	m.cleaningQueue = items
@@ -657,7 +685,7 @@ func (m UIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.scanErr = msg.err
 			m.state = stateResults
-			return m, m.showToast("Scan error: "+msg.err.Error(), true)
+			return m, m.showToast("The scan stopped: "+msg.err.Error(), true)
 		}
 		m.scanErr = nil
 		m.projects = msg.projects
@@ -699,7 +727,7 @@ func (m UIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.globalCaches = msg.caches
 		m.globalScanning = false
 		if m.globalCursor >= len(m.globalCaches) {
-			m.globalCursor = maxInt(0, len(m.globalCaches)-1)
+			m.globalCursor = max(0, len(m.globalCaches)-1)
 		}
 		return m, nil
 
@@ -710,9 +738,9 @@ func (m UIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.globalScanning = true
 		var toastCmd tea.Cmd
 		if msg.failed > 0 {
-			toastCmd = m.showToast(fmt.Sprintf("Cleaned %d (%s), %d failed: %s", msg.cleaned, engine.FormatBytes(msg.freed), msg.failed, msg.firstErr), true)
+			toastCmd = m.showToast(fmt.Sprintf("Cleaned %s, but %s failed. %s", engine.FormatBytes(msg.freed), plural(msg.failed, "cache", "caches"), oneLine(msg.firstErr)), true)
 		} else {
-			toastCmd = m.showToast(fmt.Sprintf("Cleared ~%s across %d global cache(s)", engine.FormatBytes(msg.freed), msg.cleaned), false)
+			toastCmd = m.showToast(fmt.Sprintf("Cleaned about %s from %s", engine.FormatBytes(msg.freed), plural(msg.cleaned, "cache", "caches")), false)
 		}
 		return m, tea.Batch(toastCmd, m.scanGlobalCachesCmd(), m.loadDiskInfoCmd(), m.spinner.Tick)
 
@@ -754,13 +782,20 @@ func (m UIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.scanDirsChecked = 0
 		m.scanProjectsFound = 0
 		m.scanTotalSize = 0
-		toast := m.showToast(fmt.Sprintf("Swept %s (%d blocked)", engine.FormatBytes(msg.freed), msg.blocked), msg.blocked > 0 && msg.freed == 0)
+		done := "Cleaned " + engine.FormatBytes(msg.freed)
+		if msg.blocked > 0 {
+			done += fmt.Sprintf(", left %s alone for safety", plural(msg.blocked, "item", "items"))
+		}
+		toast := m.showToast(done, msg.blocked > 0 && msg.freed == 0)
 		return m, tea.Batch(toast, m.startScanCmd(), m.loadDiskInfoCmd(), m.spinner.Tick)
 
 	case spinner.TickMsg:
 		if m.state == stateScanning || m.state == stateCleaning || m.globalScanning || m.globalCleaning || m.doctorScanning {
 			var cmd tea.Cmd
 			m.spinner, cmd = m.spinner.Update(msg)
+			if cmd != nil {
+				m.frame++
+			}
 			return m, cmd
 		}
 		return m, nil
@@ -862,6 +897,10 @@ func (m UIModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "?", "esc", "q", "enter":
 			m.showHelpModal = false
+		case "up", "k":
+			m.helpScroll = max(0, m.helpScroll-1)
+		case "down", "j":
+			m.helpScroll = min(m.helpScroll+1, 40)
 		case "ctrl+c":
 			m.cleanupAndQuit()
 			return m, tea.Quit
@@ -886,14 +925,7 @@ func (m UIModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.showPreviewModal = false
 		case msg.String() == "esc" || key.Matches(msg, keys.Preview):
 			m.showPreviewModal = false
-		case key.Matches(msg, keys.Up):
-			if m.previewCursor > 0 {
-				m.previewCursor--
-			}
-		case key.Matches(msg, keys.Down):
-			if m.previewCursor < len(proj.Artifacts)-1 {
-				m.previewCursor++
-			}
+		case move(msg, &m.previewCursor, len(proj.Artifacts), 10):
 		case key.Matches(msg, keys.Select):
 			if m.previewCursor < len(proj.Artifacts) {
 				art := proj.Artifacts[m.previewCursor]
@@ -939,11 +971,11 @@ func (m UIModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Matches(msg, keys.Help):
 		m.showHelpModal = true
+		m.helpScroll = 0
 		return m, nil
 	case key.Matches(msg, keys.CycleTheme):
 		next := NextThemeName(m.theme.Name)
-		m.theme = ThemeByName(next)
-		m.spinner.Style = lipgloss.NewStyle().Foreground(m.theme.Primary)
+		m.setTheme(ThemeByName(next))
 		return m, m.showToast("Theme: "+next, false)
 	case key.Matches(msg, keys.TabNext):
 		return m.switchTab((m.activeTab + 1) % tabCount)
@@ -1001,30 +1033,20 @@ func (m UIModel) switchTab(target tabIndex) (tea.Model, tea.Cmd) {
 
 func (m UIModel) handleProjectsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	filtered := m.getFilteredProjects()
-	page := maxInt(5, m.effectiveHeight()-14)
+	rows, _ := m.projectRows(m.effectiveHeight() - 4)
+	if move(msg, &m.cursor, len(filtered), rows) {
+		return m, nil
+	}
 
 	switch {
-	case key.Matches(msg, keys.Up):
-		if m.cursor > 0 {
-			m.cursor--
-		}
-	case key.Matches(msg, keys.Down):
-		if m.cursor < len(filtered)-1 {
-			m.cursor++
-		}
-	case key.Matches(msg, keys.PageUp):
-		m.cursor = maxInt(0, m.cursor-page)
-	case key.Matches(msg, keys.PageDown):
-		if len(filtered) > 0 {
-			m.cursor = minInt(len(filtered)-1, m.cursor+page)
-		}
+	case msg.String() == "esc":
+		m.clearSearch()
 	case key.Matches(msg, keys.Search):
 		m.search.Focus()
 		return m, textinput.Blink
 	case key.Matches(msg, keys.Sort):
 		m.sortMode = (m.sortMode + 1) % 4
 		m.cursor = 0
-		return m, m.showToast("Sort: "+m.sortMode.Label(), false)
 	case key.Matches(msg, keys.ToggleTier):
 		m.includeDeep = !m.includeDeep
 		m.cursor = 0
@@ -1042,7 +1064,6 @@ func (m UIModel) handleProjectsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.categoryFilter = next
 		m.cursor = 0
-		return m, m.showToast("Category: "+categoryLabel(next), false)
 	case key.Matches(msg, keys.Preview):
 		if len(filtered) > 0 && m.cursor < len(filtered) {
 			m.showPreviewModal = true
@@ -1091,7 +1112,7 @@ func (m UIModel) handleProjectsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					count++
 				}
 			}
-			return m, m.showToast(fmt.Sprintf("Selected %d %s project(s)", count, target), false)
+			return m, m.showToast(fmt.Sprintf("Picked %s of type %s", plural(count, "project", "projects"), engine.ShortEcosystem(engine.Project{Type: target})), false)
 		}
 	case key.Matches(msg, keys.SelectStale):
 		thresh := time.Duration(m.staleDays) * 24 * time.Hour
@@ -1105,11 +1126,11 @@ func (m UIModel) handleProjectsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				count++
 			}
 		}
-		return m, m.showToast(fmt.Sprintf("Selected %d stale project(s) (>%dd)", count, m.staleDays), false)
+		return m, m.showToast(fmt.Sprintf("Picked %s untouched for over %d days", plural(count, "project", "projects"), m.staleDays), false)
 	case key.Matches(msg, keys.Trash):
 		items, _ := m.selectedItems()
 		if len(items) == 0 {
-			return m, m.showToast("Select at least one project with Space", true)
+			return m, m.showToast("Pick a project with space first", true)
 		}
 		m.wasNukeRequest = false
 		if m.checkActiveForSelection() {
@@ -1121,7 +1142,7 @@ func (m UIModel) handleProjectsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, keys.Nuke):
 		items, _ := m.selectedItems()
 		if len(items) == 0 {
-			return m, m.showToast("Select at least one project with Space", true)
+			return m, m.showToast("Pick a project with space first", true)
 		}
 		m.wasNukeRequest = true
 		if m.checkActiveForSelection() {
@@ -1134,15 +1155,14 @@ func (m UIModel) handleProjectsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m UIModel) handleGlobalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.globalScanning || m.globalCleaning {
+		return m, nil // the list is not on screen
+	}
+	rows, _ := listRows(m.effectiveHeight() - 4)
+	if move(msg, &m.globalCursor, len(m.globalCaches), rows) {
+		return m, nil
+	}
 	switch {
-	case key.Matches(msg, keys.Up):
-		if m.globalCursor > 0 {
-			m.globalCursor--
-		}
-	case key.Matches(msg, keys.Down):
-		if m.globalCursor < len(m.globalCaches)-1 {
-			m.globalCursor++
-		}
 	case key.Matches(msg, keys.Select):
 		if m.globalCursor < len(m.globalCaches) {
 			if m.globalSelected[m.globalCursor] {
@@ -1160,49 +1180,55 @@ func (m UIModel) handleGlobalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m UIModel) handleDoctorKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	total := 0
-	for _, tc := range m.toolchains {
-		total += len(tc.UnusedVersions)
-	}
-	switch {
-	case key.Matches(msg, keys.Up):
-		if m.doctorCursor > 0 {
-			m.doctorCursor--
-		}
-	case key.Matches(msg, keys.Down):
-		if m.doctorCursor < total-1 {
-			m.doctorCursor++
-		}
-	}
+	rows, _ := listRows(m.effectiveHeight() - 4)
+	move(msg, &m.doctorCursor, len(m.doctorRows()), rows)
 	return m, nil
 }
 
 func (m UIModel) handleHistoryKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	maxScroll := maxInt(0, len(m.history.Entries)-8)
+	rows, _ := historyRows(m.effectiveHeight() - 4)
+	move(msg, &m.historyScroll, len(m.history.Entries)-rows+1, rows)
+	return m, nil
+}
+
+// move handles the keys that work the same in every list. total is how many places cursor can be.
+func move(msg tea.KeyMsg, cursor *int, total, page int) bool {
+	to := *cursor
 	switch {
 	case key.Matches(msg, keys.Up):
-		if m.historyScroll > 0 {
-			m.historyScroll--
-		}
+		to--
 	case key.Matches(msg, keys.Down):
-		if m.historyScroll < maxScroll {
-			m.historyScroll++
-		}
+		to++
+	case key.Matches(msg, keys.PageUp):
+		to -= page
+	case key.Matches(msg, keys.PageDown):
+		to += page
+	case key.Matches(msg, keys.First):
+		to = 0
+	case key.Matches(msg, keys.Last):
+		to = total - 1
+	default:
+		return false
 	}
-	return m, nil
+	*cursor = max(0, min(to, total-1))
+	return true
+}
+
+func (m *UIModel) clearSearch() {
+	if m.search.Value() != "" {
+		m.search.SetValue("")
+		m.cursor = 0
+	}
 }
 
 func (m UIModel) handleLaunchpadKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	filtered := m.getFilteredProjects()
+	if move(msg, &m.cursor, len(filtered), max(3, m.effectiveHeight()-9)) {
+		return m, nil
+	}
 	switch {
-	case key.Matches(msg, keys.Up):
-		if m.cursor > 0 {
-			m.cursor--
-		}
-	case key.Matches(msg, keys.Down):
-		if m.cursor < len(filtered)-1 {
-			m.cursor++
-		}
+	case msg.String() == "esc":
+		m.clearSearch()
 	case key.Matches(msg, keys.Search):
 		m.search.Focus()
 		return m, textinput.Blink
@@ -1252,55 +1278,4 @@ func (m *UIModel) cleanupAndQuit() {
 		m.cancelScan()
 	}
 	m.state = stateQuitting
-}
-
-// View renders the active screen or modal cleanly.
-func (m UIModel) View() string {
-	switch m.state {
-	case stateScanning:
-		return m.viewScanning()
-	case stateCleaning:
-		return m.viewCleaning()
-	case stateConfirmNuke:
-		return m.viewConfirmNuke()
-	case stateConfirmActive:
-		return m.viewConfirmActive()
-	case stateConfirmGlobal:
-		return m.viewConfirmGlobal()
-	case stateConfirmFallback:
-		return m.viewConfirmFallback()
-	case stateQuitting:
-		return "\n  Orbit clear. Catch you on the next sweep! 🛰️\n\n"
-	}
-
-	if m.showHelpModal {
-		return m.viewHelpModal()
-	}
-	if m.showPreviewModal && m.activeTab == tabProjects {
-		return m.viewPreviewModal()
-	}
-
-	header := m.renderHeader()
-	var body string
-	var hints string
-
-	switch m.activeTab {
-	case tabProjects:
-		body = m.viewProjectsTab()
-		hints = "↑/↓ nav • space select • a all • e eco • S stale • t safe/deep • c cat • i ignored • s sort • / search • p inspect • enter trash • X nuke • r rescan • T theme • ? help • q quit"
-	case tabGlobal:
-		body = m.viewGlobalTab()
-		hints = "↑/↓ nav • space select • enter clean selected • r rescan • tab switch • T theme • ? help • q quit"
-	case tabDoctor:
-		body = m.viewDoctorTab()
-		hints = "↑/↓ nav • r rescan • 1-5/tab switch • T theme • ? help • q quit"
-	case tabHistory:
-		body = m.viewHistoryTab()
-		hints = "↑/↓ scroll • 1-5/tab switch • T theme • ? help • q quit"
-	case tabLaunchpad:
-		body = m.viewLaunchpadTab()
-		hints = "↑/↓ nav • o editor • t terminal • f reveal • enter inspect • / search • 1-5/tab switch • T theme • q quit"
-	}
-
-	return header + body + "\n" + m.renderFooter(hints)
 }

@@ -3,7 +3,6 @@ package tui
 import (
 	"fmt"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -11,329 +10,361 @@ import (
 	"github.com/hariharen9/kessler/engine"
 )
 
-func (m UIModel) viewScanning() string {
-	t := m.theme
-	w := minInt(68, maxInt(44, m.effectiveWidth()-6))
-
-	rate := 0.0
-	if m.scanElapsed.Seconds() > 0.05 {
-		rate = float64(m.scanDirsChecked) / m.scanElapsed.Seconds()
+// Heights around the project list, shared with paging in handleProjectsKey.
+func (m UIModel) projectRows(bodyH int) (rows int, roomy bool) {
+	roomy = bodyH >= 20
+	used := 5 // headline, gap, toolbar, column names, gap below the list
+	if roomy {
+		used += 3 // share bar, legend and another gap
 	}
-	latest := m.scanLatestProject
-	if latest == "" {
-		latest = "—"
+	if len(m.unverified) > 0 {
+		used++
 	}
-	cur := truncateMiddle(m.scanCurrentDir, w-20)
-	if cur == "" {
-		cur = "initializing..."
-	}
-
-	var lastLine string
-	if last := m.history.LastEntry(); last != nil {
-		lastLine = fmt.Sprintf("\n  %s  %s — %d projects, %s",
-			t.fg(t.Muted).Render("Last sweep :"),
-			t.fg(t.Subtext).Render(engine.FormatAge(last.Timestamp)),
-			last.ProjectCount,
-			engine.FormatBytes(last.TotalSize))
-	}
-
-	quote := t.fg(t.Muted).Italic(true).Render(`"` + spaceQuotes[m.scanQuoteIndex] + `"`)
-
-	content := fmt.Sprintf(
-		"%s  %s\n\n"+
-			"  %s  %s\n"+
-			"  %s  %s\n"+
-			"  %s  %s %s\n"+
-			"  %s  %s\n"+
-			"  %s  %s\n"+
-			"  %s  %s%s\n\n"+
-			"  %s",
-		m.spinner.View(),
-		t.bold(t.Text).Render("Scanning orbital debris..."),
-		t.fg(t.Muted).Render("Target     :"),
-		t.fg(t.Success).Render(truncateMiddle(strings.Join(m.scanPaths, ", "), w-20)),
-		t.fg(t.Muted).Render("Scanning   :"),
-		t.fg(t.Subtext).Render(cur),
-		t.fg(t.Muted).Render("Dirs       :"),
-		t.bold(t.Text).Render(fmt.Sprintf("%d", m.scanDirsChecked)),
-		t.fg(t.Muted).Render(fmt.Sprintf("(%.0f/s)", rate)),
-		t.fg(t.Muted).Render("Projects   :"),
-		t.bold(t.Warning).Render(fmt.Sprintf("%d", m.scanProjectsFound)),
-		t.fg(t.Muted).Render("Debris     :"),
-		t.bold(t.Danger).Render(engine.FormatBytes(m.scanTotalSize)),
-		t.fg(t.Muted).Render("Latest     :"),
-		t.fg(t.Primary).Render(truncateRight(latest, w-20)),
-		lastLine,
-		quote,
-	)
-
-	box := t.card(w, t.Border).Render(content)
-	banner := t.pill("🛰  KESSLER", t.Text, t.Primary) + "  " + t.fg(t.Muted).Render("press q to cancel")
-	return lipgloss.Place(m.effectiveWidth(), m.effectiveHeight(), lipgloss.Center, lipgloss.Center, banner+"\n\n"+box)
+	return max(3, bodyH-used), roomy
 }
 
-func (m UIModel) viewProjectsTab() string {
+func (m UIModel) viewProjectsTab(w, sideW, h int) page {
 	t := m.theme
-	filtered := m.getFilteredProjects()
+	projects := m.getFilteredProjects()
+	names := engine.BuildDisplayNames(projects, m.scanPaths)
+	cursor := max(0, min(m.cursor, len(projects)-1))
+	rows, roomy := m.projectRows(h)
 
-	names := engine.BuildDisplayNames(filtered, m.scanPaths)
-	var totalSize int64
-	var maxProjSize int64
-	for _, p := range filtered {
-		totalSize += p.TotalSize
-		if p.TotalSize > maxProjSize {
-			maxProjSize = p.TotalSize
+	var total, biggest int64
+	byType := map[string]share{}
+	for _, p := range projects {
+		total += p.TotalSize
+		biggest = max(biggest, p.TotalSize)
+		s := byType[p.Type]
+		byType[p.Type] = share{engine.ShortEcosystem(engine.Project{Type: p.Type}), s.size + p.TotalSize, ecosystemColor(p.Type)}
+	}
+
+	// Headline
+	items, size := m.selectedItems()
+	note := ""
+	switch {
+	case sideW == 0 && len(items) > 0 && m.hasDiskInfo:
+		note = fg(t.Success, engine.FormatBytes(int64(m.diskInfo.Free)+size)+" free after cleaning")
+	case m.lastFreedSpace > 0:
+		note = fg(t.Success, "✓ Cleaned "+engine.FormatBytes(m.lastFreedSpace))
+	case sideW == 0 && m.hasDiskInfo:
+		note = fg(t.Muted, m.diskInfo.Mount+" "+engine.FormatBytes(int64(m.diskInfo.Free))+" free")
+	case m.lastScanDur > 0:
+		note = fg(t.Muted, "Scanned in "+m.lastScanDur.Round(10*time.Millisecond).String())
+	}
+	headline := bold(t.Debris, engine.FormatBytes(total)) + fg(t.Subtext, " to clean in ") + bold(t.Text, plural(len(projects), "project", "projects"))
+	if len(projects) == 0 {
+		headline = bold(t.Text, m.emptyHeadline())
+	}
+	lines := []string{spread(headline, note, w)}
+	if len(m.unverified) > 0 {
+		warning := fmt.Sprintf("Git could not check %d repositories, so they were left alone", len(m.unverified))
+		if len(m.unverified) == 1 {
+			warning = fmt.Sprintf("Git could not check %s, so it was left alone", filepath.Base(m.unverified[0]))
 		}
+		lines = append(lines, fg(t.Warning, "! "+warning))
 	}
-	selectedItems, selectedSize := m.selectedItems()
-
-	totalW := m.effectiveWidth()
-	showSidebar := totalW >= 98
-	sidebarW := 38
-	leftW := totalW - 4
-	if showSidebar {
-		leftW = totalW - sidebarW - 6
-	}
-	if leftW < 42 {
-		leftW = 42
-	}
-
-	// Keep cursor valid if filter shrunk list.
-	cursor := m.cursor
-	if cursor >= len(filtered) {
-		cursor = maxInt(0, len(filtered)-1)
-	}
-
-	var left strings.Builder
-	if m.lastFreedSpace > 0 {
-		left.WriteString(" " + t.bold(t.Success).Render(fmt.Sprintf("✨ Freed %s in the last sweep!", engine.FormatBytes(m.lastFreedSpace))) + "\n")
-	}
-
-	// Search + summary strip
-	summary := fmt.Sprintf(" %d projects • %s debris • sort:%s",
-		len(filtered), engine.FormatBytes(totalSize), m.sortMode.Label())
-	if m.lastScanDur > 0 {
-		summary += fmt.Sprintf(" • %s", m.lastScanDur.Round(time.Millisecond))
-	}
-	left.WriteString(" " + m.search.View() + "\n")
-	left.WriteString(t.fg(t.Subtext).Render(truncateRight(summary, leftW)) + "\n")
-	if n := len(m.unverified); n > 0 {
-		warning := fmt.Sprintf(" ! Git could not check %d repositories, so they were left alone", n)
-		if n == 1 {
-			warning = fmt.Sprintf(" ! Git could not check %s, so it was left alone", filepath.Base(m.unverified[0]))
-		}
-		left.WriteString(t.fg(t.Warning).Render(truncateRight(warning, leftW)) + "\n")
-	}
-	left.WriteString("\n")
-
-	if len(filtered) == 0 {
-		msg := " No project artifacts match the current filters."
-		if len(m.unverified) == 0 {
-			msg += " Orbit is clear!"
-		}
-		if m.includeDeep {
-			left.WriteString(t.fg(t.Success).Render(msg) + "\n")
-		} else {
-			left.WriteString(t.fg(t.Success).Render(msg) + "\n" +
-				t.fg(t.Muted).Render(" Tip: press 't' for deep builds/binaries or 'i' for gitignored dirs.") + "\n")
-		}
+	if roomy && len(projects) > 0 {
+		shares := topShares(byType, 5, t.Muted)
+		lines = append(lines, "", shareBar(shares, w), t.shareLegend(shares, w), "")
 	} else {
-		listRows := maxInt(5, m.effectiveHeight()-14)
-		if len(m.unverified) > 0 {
-			listRows = maxInt(5, listRows-1)
-		}
-		start := cursor - listRows/2
-		if start < 0 {
-			start = 0
-		}
-		end := start + listRows
-		if end > len(filtered) {
-			end = len(filtered)
-			start = maxInt(0, end-listRows)
-		}
+		lines = append(lines, "")
+	}
+	lines = append(lines, m.toolbar(w))
 
-		// Compute responsive project name column width.
-		nameCol := leftW - 36
-		if nameCol < 14 {
-			nameCol = 14
-		}
-		if nameCol > 34 {
-			nameCol = 34
-		}
-		barW := 8
-		if leftW < 64 {
-			barW = 5
-		}
-
-		for i := start; i < end; i++ {
-			proj := filtered[i]
-			isCursor := i == cursor
-
-			// Determine partial vs full selection indicator.
-			selMark := " "
-			if m.selected[proj.Path] {
-				checkedCount := 0
-				for _, a := range proj.Artifacts {
-					if !m.deselectedArtifacts[a.Path] {
-						checkedCount++
-					}
-				}
-				if checkedCount == len(proj.Artifacts) {
-					selMark = "x"
-				} else if checkedCount > 0 {
-					selMark = "~"
-				}
-			}
-
-			ptr := " "
-			if isCursor {
-				ptr = t.bold(t.Primary).Render("›")
-			}
-
-			dispName := truncateRight(names[proj.Path], nameCol)
-			nameStyled := padRightVisual(dispName, nameCol)
-			if m.selected[proj.Path] {
-				nameStyled = t.bold(t.Success).Render(nameStyled)
-			} else if idx := strings.LastIndex(dispName, "/"); idx > 0 {
-				parent := dispName[:idx+1]
-				leaf := dispName[idx+1:]
-				nameStyled = padRightVisual(t.fg(t.Muted).Render(parent)+t.bold(t.Text).Render(leaf), nameCol)
-			} else if isCursor {
-				nameStyled = t.bold(t.Text).Render(nameStyled)
-			} else {
-				nameStyled = t.fg(t.Subtext).Render(nameStyled)
-			}
-
-			ratio := 0.0
-			if maxProjSize > 0 {
-				ratio = float64(proj.TotalSize) / float64(maxProjSize)
-			}
-			spark := renderBar(ratio, barW, t.Primary, t.BarTrack)
-
-			ageText := engine.FormatAgeCompact(proj.LastModTime)
-			ageColor := t.Muted
-			if !proj.LastModTime.IsZero() {
-				days := int(time.Since(proj.LastModTime).Hours() / 24)
-				if days >= 365 {
-					ageColor = t.Danger
-				} else if days >= m.staleDays {
-					ageColor = t.Warning
-				}
-			}
-			ageStyled := lipgloss.NewStyle().Foreground(ageColor).Render(fmt.Sprintf("%5s", ageText))
-			sizeStyled := lipgloss.NewStyle().Bold(isCursor).Foreground(t.Text).Render(fmt.Sprintf("%9s", engine.FormatBytes(proj.TotalSize)))
-
-			line := fmt.Sprintf(" %s [%s] %s %s %s %s %s", ptr, selMark, ecosystemChip(proj.Type), nameStyled, spark, ageStyled, sizeStyled)
-			if isCursor {
-				line = lipgloss.NewStyle().Background(t.Surface).Render(padRightVisual(line, leftW))
-			}
-			left.WriteString(line + "\n")
-		}
-
-		// Selected row path footer
-		if cursor < len(filtered) {
-			p := filtered[cursor]
-			meta := truncateMiddle(p.Path, leftW-4)
-			if len(p.Types) > 1 {
-				meta += "  (" + strings.Join(p.Types, " + ") + ")"
-			}
-			left.WriteString("\n " + t.fg(t.Muted).Italic(true).Render(truncateRight(meta, leftW-2)) + "\n")
-		}
+	if len(projects) == 0 {
+		lines = append(lines, "", fg(t.Subtext, m.emptyAdvice()))
+	} else {
+		lines = append(lines, m.projectList(projects, names, cursor, biggest, w, rows)...)
 	}
 
-	leftPane := lipgloss.NewStyle().Width(leftW).Render(left.String())
-	if !showSidebar {
-		return leftPane
+	p := page{main: lines, keys: []hint{
+		{key: "space", label: "Pick"}, {key: "enter", label: "Trash"}, {key: "p", label: "Look inside"}, {key: "a", label: "Pick all"},
+		{key: "S", label: "Pick stale"}, {key: "e", label: "Pick same type"}, {key: "r", label: "Rescan"}, {key: "tab", label: "Next tab"}, {key: "T", label: "Theme"},
+	}}
+	if len(projects) == 0 {
+		p.keys = []hint{{key: "r", label: "Rescan"}, {key: "tab", label: "Next tab"}, {key: "T", label: "Theme"}}
+	}
+	if sideW > 0 {
+		p.side = m.projectSide(projects, names, cursor, sideW-4, h)
 	}
 
-	// --- Right Pane: Orbital Telemetry ---
-	var side strings.Builder
-	side.WriteString(t.bold(t.Text).Render("ORBITAL TELEMETRY") + "\n\n")
+	if len(items) > 0 {
+		p.raise = true
+		picked := map[string]bool{}
+		for _, it := range items {
+			picked[it.ProjectRoot] = true
+		}
+		left := fg(t.Success, "■ ") + bold(t.Text, engine.FormatBytes(size)) + fg(t.Subtext, " picked: "+
+			plural(len(items), "item", "items")+" in "+plural(len(picked), "project", "projects"))
+		right := t.button("enter", "Move to trash", t.Success) + "   " + t.button("X", "Delete for good", t.Danger)
+		if lipgloss.Width(left)+lipgloss.Width(right)+2 > w+sideW {
+			left = fg(t.Success, "■ ") + bold(t.Text, engine.FormatBytes(size))
+		}
+		p.tray = spread(left, right, m.effectiveWidth()-4)
+	} else if len(projects) > 0 {
+		p.tray = m.placeLine(cursor, len(projects), projects[cursor].Path)
+	}
+	return p
+}
 
-	if m.hasDiskInfo && m.diskInfo.Total > 0 {
-		pct := m.diskInfo.UsedPercent
-		barCol := t.Success
-		if pct > 90 {
-			barCol = t.Danger
-		} else if pct > 75 {
-			barCol = t.Warning
+// placeLine shows the position in a list and the full path of the focused item.
+func (m UIModel) placeLine(cursor, total int, path string) string {
+	t := m.theme
+	place := fmt.Sprintf("%d of %d", cursor+1, total)
+	return fg(t.Subtext, place) + "  " + fg(t.Muted, shorten(path, m.effectiveWidth()-8-len(place)))
+}
+
+func (m UIModel) filtersActive() bool {
+	return strings.TrimSpace(m.search.Value()) != "" || m.categoryFilter != ""
+}
+
+func (m UIModel) emptyHeadline() string {
+	switch {
+	case m.scanErr != nil:
+		return "The scan did not finish"
+	case m.filtersActive():
+		return "Nothing matches"
+	case len(m.unverified) > 0:
+		return "Nothing to clean in the projects Kessler could check"
+	default:
+		return "Nothing to clean. Orbit is clear."
+	}
+}
+
+func (m UIModel) emptyAdvice() string {
+	switch {
+	case m.scanErr != nil:
+		return m.scanErr.Error() + ". Press r to try again."
+	case m.search.Value() != "":
+		return "Press esc to clear the search."
+	case m.categoryFilter != "":
+		return "Press c until it says " + categoryLabel("") + "."
+	case !m.includeDeep:
+		return "Press t to include builds, or i to include folders that git ignores."
+	case !m.showIgnored:
+		return "Press i to include folders that git ignores."
+	default:
+		return "Press r to scan again."
+	}
+}
+
+// toolbar shows each setting next to the key that changes it. While searching it is the search box.
+func (m UIModel) toolbar(w int) string {
+	t := m.theme
+	if m.search.Focused() {
+		keys := t.hints([]hint{{key: "enter", label: "Keep"}, {key: "esc", label: "Clear"}}, w)
+		return spread(bold(t.Primary, "/ ")+m.search.View(), keys, w)
+	}
+	search := hint{key: "/", label: "Search"}
+	if v := m.search.Value(); v != "" {
+		search = hint{key: "/", label: `"` + v + `"`, color: t.Primary}
+	}
+	tier := hint{key: "t", label: "Safe only", color: t.Subtext}
+	if m.includeDeep {
+		tier = hint{key: "t", label: "Builds too", color: t.Warning}
+	}
+	kind := hint{key: "c", label: categoryLabel(m.categoryFilter), color: t.Subtext}
+	if m.categoryFilter != "" {
+		kind.color = t.Primary
+	}
+	ignored := hint{key: "i", label: "Ignored off", color: t.Subtext}
+	if m.showIgnored {
+		ignored = hint{key: "i", label: "Ignored on", color: t.Primary}
+	}
+	return t.hints([]hint{search, tier, {key: "s", label: m.sortMode.Label(), color: t.Subtext}, kind, ignored}, w)
+}
+
+type projectColumns struct{ name, kind, bar int }
+
+func columnsFor(w int) projectColumns {
+	c := projectColumns{kind: 14}
+	free := w - 2 - 4 - 6 - 10 - 2 // edges, mark, idle and size
+	if w < 66 {
+		c.kind = 0
+	} else {
+		free -= c.kind + 1
+	}
+	c.bar = min(26, max(6, free/3))
+	c.name = free - c.bar - 1
+	return c
+}
+
+func (m UIModel) projectList(projects []engine.Project, names map[string]string, cursor int, biggest int64, w, rows int) []string {
+	t := m.theme
+	col := columnsFor(w)
+	kindHead := ""
+	if col.kind > 0 {
+		kindHead = fit("Type", col.kind) + " "
+	}
+	out := []string{fg(t.Muted, "    "+fit("Project", col.name)+" "+kindHead+strings.Repeat(" ", col.bar)+" "+fitLeft("Idle", 6)+fitLeft("Size", 10))}
+
+	start, end := window(cursor, len(projects), rows)
+	for i := start; i < end; i++ {
+		p := projects[i]
+		focused := i == cursor
+		size := engine.FormatBytes(p.TotalSize)
+		sizeStyled := fg(t.Text, size)
+		if focused {
+			sizeStyled = bold(t.Text, size)
 		}
-		side.WriteString(fmt.Sprintf("%s %s\n", t.fg(t.Muted).Render("Drive:"), t.fg(t.Text).Render(truncateRight(m.diskInfo.Mount, 24))))
-		side.WriteString(renderBar(pct/100.0, sidebarW-6, barCol, t.BarTrack) + "\n")
-		side.WriteString(t.fg(t.Subtext).Render(fmt.Sprintf("%s free of %s (%.1f%% used)\n",
-			engine.FormatBytes(int64(m.diskInfo.Free)),
-			engine.FormatBytes(int64(m.diskInfo.Total)),
-			pct)))
-		if selectedSize > 0 {
-			projected := int64(m.diskInfo.Free) + selectedSize
-			side.WriteString(t.fg(t.Success).Render(fmt.Sprintf("After clean → %s free\n", engine.FormatBytes(projected))))
+		kind := ""
+		if col.kind > 0 {
+			kind = fit(fg(ecosystemColor(p.Type), engine.ShortEcosystem(p)), col.kind) + " "
 		}
-		side.WriteString("\n")
+		row := " " + t.mark(m.projectMark(p)) + " " +
+			m.projectName(names[p.Path], focused, col.name) + " " + kind +
+			sizeBar(p.TotalSize, biggest, col.bar, t.Debris) + " " +
+			fitLeft(m.idle(p.LastModTime), 6) + fitLeft(sizeStyled, 10)
+		out = append(out, t.listRow(row, focused, t.scrollMark(i-start, start, end-start, len(projects)), w))
+	}
+	return out
+}
+
+func (m UIModel) projectMark(p engine.Project) mark {
+	n := 0
+	for _, a := range p.Artifacts {
+		if m.isArtifactSelected(p.Path, a) {
+			n++
+		}
+	}
+	switch n {
+	case 0:
+		return unpicked
+	case len(p.Artifacts):
+		return checked
+	default:
+		return partly
+	}
+}
+
+// projectName keeps the last part readable when the name includes parent folders.
+func (m UIModel) projectName(name string, focused bool, width int) string {
+	t := m.theme
+	parent, leaf := "", name
+	if i := strings.LastIndex(name, "/"); i > 0 {
+		parent, leaf = name[:i+1], name[i+1:]
+	}
+	if room := width - lipgloss.Width(leaf); lipgloss.Width(parent) > room {
+		parent = shorten(parent, max(0, room))
+	}
+	styled := fg(t.Subtext, leaf)
+	if focused {
+		styled = bold(t.Text, leaf)
+	}
+	if parent != "" {
+		styled = fg(t.Muted, parent) + styled
+	}
+	return fit(styled, width)
+}
+
+// idle is how long a project has been untouched, warmer the longer it is.
+func (m UIModel) idle(last time.Time) string {
+	t := m.theme
+	text := strings.TrimSpace(engine.FormatAgeCompact(last))
+	color := t.Muted
+	if days := time.Since(last).Hours() / 24; !last.IsZero() && days >= 365 {
+		color = t.Debris
+	} else if !last.IsZero() && days >= float64(m.staleDays) {
+		color = t.Warning
+	}
+	return fg(color, text)
+}
+
+func (m UIModel) projectSide(projects []engine.Project, names map[string]string, cursor, w, h int) []string {
+	t := m.theme
+	disk := m.diskLines(w)
+	var out []string
+
+	const details = 9 // name, age and a useful number of folders
+	if mapH := min(15, h-len(disk)-details-3); mapH >= 8 {
+		focused := ""
+		if len(projects) > 0 {
+			focused = projects[cursor].Path
+		}
+		out = append(out, "")
+		out = append(out, m.orbitMap(projects, focused, w, mapH)...)
+		out = append(out, "")
+	} else {
+		out = append(out, "")
 	}
 
-	side.WriteString(fmt.Sprintf("%-12s %s\n", t.fg(t.Muted).Render("Debris"), t.bold(t.Text).Render(engine.FormatBytes(totalSize))))
-	side.WriteString(fmt.Sprintf("%-12s %s\n", t.fg(t.Muted).Render("Selected"), t.bold(t.Success).Render(fmt.Sprintf("%s (%d items)", engine.FormatBytes(selectedSize), len(selectedItems)))))
-
-	// Top ecosystem breakdown
-	ecoTotals := make(map[string]int64)
-	for _, p := range filtered {
-		ecoTotals[p.Type] += p.TotalSize
-	}
-	if len(ecoTotals) > 0 {
-		type kv struct {
-			name string
-			size int64
+	if len(projects) > 0 {
+		p := projects[cursor]
+		kind := fg(ecosystemColor(p.Type), engine.ShortEcosystem(p))
+		out = append(out, spread(bold(t.Text, fit1(names[p.Path], w-lipgloss.Width(kind)-2)), kind, w),
+			fg(t.Muted, "Last touched "+engine.FormatAge(p.LastModTime)))
+		if len(p.Types) > 2 { // the short name above leaves some out
+			out = append(out, t.text(t.Muted, strings.Join(p.Types, ", "), w)...)
 		}
-		var list []kv
-		for k, v := range ecoTotals {
-			list = append(list, kv{k, v})
-		}
-		sort.Slice(list, func(i, j int) bool { return list[i].size > list[j].size })
-
-		side.WriteString("\n" + t.bold(t.Subtext).Render("Top Ecosystems") + "\n")
-		for i, kv := range list {
-			if i >= 5 {
-				break
-			}
-			ratio := 0.0
-			if totalSize > 0 {
-				ratio = float64(kv.size) / float64(totalSize)
-			}
-			label := truncateRight(kv.name, 14)
-			side.WriteString(fmt.Sprintf("%s %s %s\n",
-				padRightVisual(t.fg(t.Subtext).Render(label), 14),
-				renderBar(ratio, 7, ecosystemShortColor(kv.name), t.BarTrack),
-				t.fg(t.Text).Render(fmt.Sprintf("%8s", engine.FormatBytes(kv.size)))))
-		}
-	}
-
-	// Cursor project artifact preview
-	if len(filtered) > 0 && cursor < len(filtered) {
-		p := filtered[cursor]
-		side.WriteString("\n" + t.bold(t.Subtext).Render("Target Preview") + "\n")
-		side.WriteString(ecosystemChip(p.Type) + " " + t.bold(t.Text).Render(truncateRight(names[p.Path], sidebarW-12)) + "\n")
-
-		maxItems := maxInt(3, m.effectiveHeight()-29)
+		out = append(out, "")
+		room := max(1, h-len(out)-len(disk)-2)
 		for i, a := range p.Artifacts {
-			if i >= maxItems {
-				side.WriteString(t.fg(t.Muted).Italic(true).Render(fmt.Sprintf("  +%d more (press p to inspect)\n", len(p.Artifacts)-maxItems)))
+			if i == room-1 && len(p.Artifacts) > room {
+				out = append(out, fg(t.Muted, fmt.Sprintf("  %d more, press p to look inside", len(p.Artifacts)-i)))
 				break
 			}
-			mark := " "
-			if m.isArtifactSelected(p.Path, a) {
-				mark = t.fg(t.Success).Render("✓")
-			}
-			name := truncateRight(a.RelPath, 16)
-			if name == "" {
-				name = truncateRight(filepath.Base(a.Path), 16)
-			}
-			side.WriteString(fmt.Sprintf("%s %s %s\n",
-				mark,
-				padRightVisual(lipgloss.NewStyle().Foreground(tierColor(t, a.Tier)).Render(name), 16),
-				t.fg(t.Text).Render(fmt.Sprintf("%9s", engine.FormatBytes(a.Size)))))
+			out = append(out, m.artifactLine(p, a, w))
 		}
 	}
+	for len(out) < h-len(disk)-1 {
+		out = append(out, "")
+	}
+	return append(out, disk...)
+}
 
-	sidebar := t.card(sidebarW, t.BorderDim).Render(side.String())
-	return lipgloss.JoinHorizontal(lipgloss.Top, leftPane, "  ", sidebar)
+func artifactName(a engine.Artifact) string {
+	if a.RelPath != "" {
+		return a.RelPath
+	}
+	return filepath.Base(a.Path)
+}
+
+func (m UIModel) artifactLine(p engine.Project, a engine.Artifact, w int) string {
+	t := m.theme
+	state := unpicked
+	if m.isArtifactSelected(p.Path, a) {
+		state = checked
+	}
+	right := fg(t.Text, engine.FormatBytes(a.Size))
+	if a.Tier != engine.TierSafe {
+		right = fg(tierColor(t, a.Tier), tierLabel(a.Tier)) + "  " + right
+	}
+	return spread(t.mark(state)+" "+fg(tierColor(t, a.Tier), fit1(artifactName(a), w-lipgloss.Width(right)-4)), right, w)
+}
+
+func tierLabel(tier engine.Tier) string {
+	switch tier {
+	case engine.TierDeep:
+		return "build"
+	case engine.TierIgnored:
+		return "ignored"
+	default:
+		return string(tier)
+	}
+}
+
+// diskLines shows the drive, and what the current selection would give back.
+func (m UIModel) diskLines(w int) []string {
+	t := m.theme
+	if !m.hasDiskInfo || m.diskInfo.Total == 0 {
+		return nil
+	}
+	used, color := m.diskLook()
+	free, total := int64(m.diskInfo.Free), int64(m.diskInfo.Total)
+	_, size := m.selectedItems()
+
+	usedCells := int(used*float64(w) + 0.5)
+	backCells := 0
+	if size > 0 {
+		backCells = min(usedCells, max(1, int(float64(size)/float64(total)*float64(w)+0.5)))
+	}
+	bar := fg(color, strings.Repeat("━", usedCells-backCells)) + fg(t.Success, strings.Repeat("━", backCells)) + fg(t.Line, strings.Repeat("─", w-usedCells))
+
+	line := spread(fg(t.Subtext, m.diskInfo.Mount+" "+engine.FormatBytes(free)+" free"), fg(t.Muted, fmt.Sprintf("%.0f%% full", used*100)), w)
+	after := fg(t.Muted, "of "+engine.FormatBytes(total))
+	if size > 0 {
+		after = fg(t.Success, engine.FormatBytes(free+size)+" free once this is cleaned")
+	}
+	return []string{line, bar, after}
 }

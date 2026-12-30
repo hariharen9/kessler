@@ -97,7 +97,7 @@ func TestTabsThemesAndModalsRender(t *testing.T) {
 
 	// Help modal open & close.
 	m = pressKey(t, m, "?")
-	if !m.showHelpModal || !strings.Contains(m.View(), "KEYBOARD SHORTCUTS") {
+	if !m.showHelpModal || !strings.Contains(m.View(), "Get around") {
 		t.Fatalf("expected help modal to open")
 	}
 	m = pressKey(t, m, "esc")
@@ -109,15 +109,12 @@ func TestTabsThemesAndModalsRender(t *testing.T) {
 func TestHeaderTabsStayOnSingleRow(t *testing.T) {
 	m := sampleModel(t)
 	m = pressKey(t, m, "2") // Activate tab 2 (Caches)
-	header := m.renderHeader()
+	header := m.View()
 	lines := strings.Split(header, "\n")
-	if len(lines) < 2 {
-		t.Fatalf("expected at least 2 header lines, got %d: %q", len(lines), header)
-	}
-	tabLine := lines[1]
+	tabLine := lines[0]
 	for _, want := range []string{"1 Projects", "2 Caches", "3 Doctor", "4 History", "5 Launchpad"} {
 		if !strings.Contains(tabLine, want) {
-			t.Fatalf("expected %q on the single tab label row, got:\n%s", want, header)
+			t.Fatalf("expected %q on the single tab label row, got:\n%s", want, tabLine)
 		}
 	}
 }
@@ -143,8 +140,8 @@ func TestSelectionStaleAndIndividualArtifactToggle(t *testing.T) {
 	if len(items) != 1 || sz != 1000 {
 		t.Fatalf("expected only .astro (1000 B) selected after toggling node_modules off, got %d items, %d bytes", len(items), sz)
 	}
-	if out := m.View(); !strings.Contains(out, "QUICK-LOOK") {
-		t.Fatalf("expected quick-look pane in preview modal")
+	if out := m.View(); !strings.Contains(out, "Pick this one") {
+		t.Fatalf("expected the picking hint in the preview modal")
 	}
 	m = pressKey(t, m, "esc")
 	if m.showPreviewModal {
@@ -176,5 +173,64 @@ func TestProjectsTabSaysWhenGitCouldNotCheck(t *testing.T) {
 	}
 	if strings.Contains(view, "Orbit is clear") {
 		t.Error("the dashboard says all is clear, but one repository was not checked")
+	}
+}
+
+func TestListKeysMoveOnEveryTab(t *testing.T) {
+	cursors := map[string]func(UIModel) int{
+		"1": func(m UIModel) int { return m.cursor },
+		"2": func(m UIModel) int { return m.globalCursor },
+		"3": func(m UIModel) int { return m.doctorCursor },
+		"4": func(m UIModel) int { return m.historyScroll },
+		"5": func(m UIModel) int { return m.cursor },
+	}
+	for tab, cursor := range cursors {
+		m := demoModel()
+		m = pressKey(t, m, tab)
+		m.history = demoModel().history // opening the tab loads this computer's own
+		m = pressKey(t, m, "j")
+		if cursor(m) != 1 {
+			t.Errorf("tab %s: j moved to %d, want 1", tab, cursor(m))
+		}
+		m = pressKey(t, m, "G")
+		last := cursor(m)
+		if m = pressKey(t, m, "j"); last < 2 || cursor(m) != last {
+			t.Errorf("tab %s: G went to %d and j then to %d", tab, last, cursor(m))
+		}
+		m = pressKey(t, m, "g")
+		if m = pressKey(t, m, "k"); cursor(m) != 0 {
+			t.Errorf("tab %s: g and k ended at %d, want 0", tab, cursor(m))
+		}
+	}
+}
+
+func TestEscClearsAKeptSearch(t *testing.T) {
+	m := demoModel()
+	all := len(m.getFilteredProjects())
+	for _, k := range []string{"/", "s", "p", "i", "k", "e", "enter"} {
+		m = pressKey(t, m, k)
+	}
+	if got := len(m.getFilteredProjects()); got != 22 || m.search.Focused() {
+		t.Fatalf("searching for spike left %d projects, focused %v", got, m.search.Focused())
+	}
+	if m = pressKey(t, m, "esc"); len(m.getFilteredProjects()) != all {
+		t.Error("esc did not bring every project back")
+	}
+}
+
+func TestPickedSizeAndCleaningKeysAreOnScreen(t *testing.T) {
+	m := pressKey(t, demoModel(), " ")
+	view := m.View()
+	for _, want := range []string{"8.3 GB", "picked: 2 items in 1 project", "Move to trash", "Delete for good"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("the dashboard does not show %q", want)
+		}
+	}
+	m = pressKey(t, m, "X")
+	if m.state != stateConfirmNuke || !strings.Contains(m.View(), "you cannot get them back") {
+		t.Error("X does not warn before deleting for good")
+	}
+	if m = pressKey(t, m, "n"); m.state != stateResults || len(m.selected) != 1 {
+		t.Error("n does not go back with the same project picked")
 	}
 }
