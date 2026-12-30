@@ -80,6 +80,8 @@ func runClean(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("scan failed: %w", err)
 	}
+	unverified := scanner.UnverifiedRepos()
+	warnUnverified(unverified)
 
 	opts, err := buildFilterOptions(deep, cleanIncludeIgnored, cleanMinSize, cleanOlderThan, cleanCategories, cleanTypes)
 	if err != nil {
@@ -95,7 +97,11 @@ func runClean(cmd *cobra.Command, args []string) error {
 		if cleanJSON {
 			return json.NewEncoder(os.Stdout).Encode(engine.CleanResult{Items: []engine.ItemResult{}})
 		}
-		fmt.Print("  No project artifacts match the current filters. Orbit is clear! 🛰️\n\n")
+		if len(unverified) == 0 {
+			fmt.Print("  No project artifacts match the current filters. Orbit is clear! 🛰️\n\n")
+		} else {
+			fmt.Print("  Nothing found in the projects Kessler could check.\n\n")
+		}
 		return nil
 	}
 

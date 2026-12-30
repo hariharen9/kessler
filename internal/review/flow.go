@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/hariharen9/kessler/engine"
@@ -36,6 +37,10 @@ type flow struct {
 	// Used only by page callbacks, which all run on the dialog's thread.
 	deep     bool
 	cleaning bool
+
+	mu       sync.Mutex // orders the "Stopping…" page before the result page
+	finished bool
+	stop     context.CancelFunc
 }
 
 // Start returns the first page and scans in the background. Later pages go to ui.
@@ -75,10 +80,15 @@ func (f *flow) reviewPage(ctx context.Context, deep bool) taskdialog.Page {
 		f.ui.Show(f.reviewPage(ctx, checked))
 	}
 	page.OnButton = func(id int) bool {
+		if f.cleaning { // this page stays up for a moment after Clean is pressed
+			if id != ButtonClean && id != ButtonDetails {
+				f.stopCleaning()
+			}
+			return true
+		}
 		switch id {
 		case ButtonClean:
-			// A second press, or a press just after the box changed but before the list did.
-			if f.cleaning || deep != f.deep {
+			if deep != f.deep { // the box has changed, but the list has not caught up yet
 				return true
 			}
 			f.cleaning = true
@@ -96,21 +106,16 @@ func (f *flow) reviewPage(ctx context.Context, deep bool) taskdialog.Page {
 }
 
 func (f *flow) startCleaning(ctx context.Context, plan Plan) {
-	ctx, stop := context.WithCancel(ctx)
+	ctx, f.stop = context.WithCancel(ctx)
 	page := CleaningPage()
 	page.OnButton = func(int) bool {
-		stop()
-		stopping := page
-		stopping.Heading = "Stopping after the current item…"
-		stopping.Progress = taskdialog.Marquee
-		stopping.OnButton = func(int) bool { return true }
-		f.ui.Show(stopping)
+		f.stopCleaning()
 		return true
 	}
 	f.ui.Show(page)
 
 	go func() {
-		defer stop()
+		defer f.stop()
 		res := plan.Clean(ctx, f.scan.DangerZone, f.deps.Snapshot(), f.deps.Trash, func(done, total int, name string) {
 			f.ui.Progress(done*100/total, progressText(done, total, name))
 		})
@@ -124,6 +129,25 @@ func (f *flow) startCleaning(ctx context.Context, plan Plan) {
 			DurationMs:   time.Since(f.started).Milliseconds(),
 		})
 		cancelled := slices.ContainsFunc(res.Items, func(r engine.ItemResult) bool { return r.Reason == reasonCancelled })
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.finished = true
 		f.ui.Show(ResultPage(f.folder, res, cancelled))
 	}()
+}
+
+// stopCleaning does nothing once the result is on its way: "Stopping…" would replace it for good.
+func (f *flow) stopCleaning() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.finished {
+		return
+	}
+	f.stop()
+	page := CleaningPage()
+	page.Heading = "Stopping after the current item…"
+	page.Body = ""
+	page.Progress = taskdialog.Marquee
+	page.OnButton = func(int) bool { return true }
+	f.ui.Show(page)
 }

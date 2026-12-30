@@ -163,3 +163,18 @@ func TestCategoryFilterCycles(t *testing.T) {
 		t.Fatalf("expected only cache artifact (1000 B), got %+v", filtered)
 	}
 }
+
+func TestProjectsTabSaysWhenGitCouldNotCheck(t *testing.T) {
+	config := t.TempDir() // a finished scan is saved to the history
+	for _, name := range []string{"APPDATA", "XDG_CONFIG_HOME", "HOME", "USERPROFILE"} {
+		t.Setenv(name, config)
+	}
+	updated, _ := sampleModel(t).Update(scanCompleteMsg{unverified: []string{filepath.Join("work", "my-repo")}})
+	view := updated.(UIModel).View()
+	if !strings.Contains(view, "Git could not check my-repo") {
+		t.Error("the dashboard does not say that my-repo was left alone")
+	}
+	if strings.Contains(view, "Orbit is clear") {
+		t.Error("the dashboard says all is clear, but one repository was not checked")
+	}
+}

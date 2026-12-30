@@ -87,6 +87,7 @@ func runDaemonCheck(dryRun bool) error {
 	if err != nil {
 		return err
 	}
+	warnUnverified(scanner.UnverifiedRepos())
 
 	opts := engine.FilterOptions{
 		IncludeDeep: false,

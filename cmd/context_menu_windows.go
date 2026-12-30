@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/hariharen9/kessler/internal/shellmenu"
@@ -75,10 +76,17 @@ func runContextMenu(*cobra.Command, []string) error {
 	return nil
 }
 
-// checkInstallable rejects builds that will not be there tomorrow, such as those from 'go run'.
+// goBuildDir matches Go's build cache and its temporary folders.
+var goBuildDir = regexp.MustCompile(`(?i)^go-build\d*$`)
+
+// checkInstallable rejects copies that will not be there tomorrow, such as those from 'go run' and npx.
 func checkInstallable(exe, tempDir string) error {
 	rel, err := filepath.Rel(tempDir, exe)
-	if err == nil && rel != ".." && !strings.HasPrefix(rel, `..\`) {
+	temporary := err == nil && rel != ".." && !strings.HasPrefix(rel, `..\`)
+	for _, part := range strings.Split(filepath.ToSlash(exe), "/") {
+		temporary = temporary || goBuildDir.MatchString(part) || strings.EqualFold(part, "_npx")
+	}
+	if temporary {
 		return fmt.Errorf("%s is a temporary copy, so the menu entry would stop working; install Kessler first", exe)
 	}
 	return nil

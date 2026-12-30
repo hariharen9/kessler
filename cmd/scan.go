@@ -73,6 +73,8 @@ func runScan(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("scan failed: %w", err)
 	}
+	unverified := scanner.UnverifiedRepos()
+	defer warnUnverified(unverified) // last, so a long table does not push it off the screen
 
 	opts, err := buildFilterOptions(deep, scanIncludeIgnored, scanMinSize, scanOlderThan, scanCategories, scanTypes)
 	if err != nil {
@@ -97,7 +99,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 			return err
 		}
 	case "table", "":
-		outputScanTable(filtered, scanPaths, userConfig.StaleDays, deep, scanSummary, time.Since(start))
+		outputScanTable(filtered, scanPaths, userConfig.StaleDays, deep, scanSummary, len(unverified) == 0, time.Since(start))
 	default:
 		return fmt.Errorf("unsupported --format %q (expected table, json, markdown, or csv)", scanFormat)
 	}
@@ -238,7 +240,7 @@ func outputScanJSON(projects []engine.Project, scanPaths []string, staleDays int
 	return enc.Encode(out)
 }
 
-func outputScanTable(projects []engine.Project, scanPaths []string, staleDays int, isDeep bool, showSummary bool, elapsed time.Duration) {
+func outputScanTable(projects []engine.Project, scanPaths []string, staleDays int, isDeep bool, showSummary, allChecked bool, elapsed time.Duration) {
 	modeLabel := "Safe mode"
 	if isDeep {
 		modeLabel = "Deep mode"
@@ -247,7 +249,11 @@ func outputScanTable(projects []engine.Project, scanPaths []string, staleDays in
 	fmt.Println(cliui.Banner("SCAN", subtitle))
 
 	if len(projects) == 0 {
-		fmt.Println("  " + cliui.Fg("No project artifacts found. Orbit is clear! 🛰️", cliui.ColSuccess) + "\n")
+		if allChecked {
+			fmt.Println("  " + cliui.Fg("No project artifacts found. Orbit is clear! 🛰️", cliui.ColSuccess) + "\n")
+		} else {
+			fmt.Print("  Nothing found in the projects Kessler could check.\n\n")
+		}
 		return
 	}
 

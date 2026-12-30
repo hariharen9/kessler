@@ -54,7 +54,7 @@ without ever touching your source code.
 
 Run without a subcommand to launch the interactive TUI dashboard.
 Custom config and rules live in ` + platform.ConfigDir(),
-	Args: cobra.ArbitraryArgs,
+	Args:              cobra.ArbitraryArgs,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error { return loadSettings(cmd) },
 	RunE: func(cmd *cobra.Command, args []string) error {
 		scanPaths := resolveScanPaths(args)
@@ -114,9 +114,11 @@ func loadSettings(cmd *cobra.Command) error {
 		userConfig.Theme = themeFlag
 	}
 
-	loadCommunityRules()
-	loadUserRules()
-	return nil
+	if CommunityRulesData, err = readRules("community-rules.yaml"); err != nil {
+		return err
+	}
+	UserRulesData, err = readRules("rules.yaml")
+	return err
 }
 
 func resolveScanPaths(args []string) []string {
@@ -129,15 +131,28 @@ func resolveScanPaths(args []string) []string {
 	return []string{"."}
 }
 
-func loadUserRules() {
-	if data, _, err := platform.ReadConfigFile("rules.yaml"); err == nil {
-		UserRulesData = data
+// readRules returns nil when there is no such file. Any other problem is an error, because going on
+// without the rules would drop the protections in them.
+func readRules(name string) ([]byte, error) {
+	data, _, err := platform.ReadConfigFile(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read rules: %w", err)
+	}
+	return data, nil
 }
 
-func loadCommunityRules() {
-	if data, _, err := platform.ReadConfigFile("community-rules.yaml"); err == nil {
-		CommunityRulesData = data
+// warnUnverified says on stderr which repositories were left alone because git could not check them.
+func warnUnverified(repos []string) {
+	const max = 5
+	for i, repo := range repos {
+		if i == max {
+			fmt.Fprintf(os.Stderr, "  ⚠️  and %d more\n", len(repos)-max)
+			break
+		}
+		fmt.Fprintln(os.Stderr, "  ⚠️  "+engine.UnverifiedMessage(repo))
 	}
 }
 

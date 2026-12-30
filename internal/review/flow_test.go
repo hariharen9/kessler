@@ -155,6 +155,9 @@ func TestFlowCancelWhileCleaning(t *testing.T) {
 	if stopping.Heading != "Stopping after the current item…" || !stopping.OnButton(taskdialog.ButtonCancel) {
 		t.Errorf("page = %q", stopping.Heading)
 	}
+	if stopping.Body != "" {
+		t.Errorf("the stopping page says %q", stopping.Body)
+	}
 	close(release)
 	if p := f.ui.next(t); p.Heading != "Stopped. Cleaned 2.0 MB" {
 		t.Errorf("page = %q", p.Heading)
@@ -231,4 +234,50 @@ func TestFlowScanError(t *testing.T) {
 	f.deps.Scan = func(context.Context, string) (Scan, error) { return Scan{}, errors.New("user rules: bad tier") }
 	f.start()
 	expectPage(t, f.ui.next(t), "Kessler could not scan this folder", "user rules: bad tier", "")
+}
+
+// The review page stays up for a moment after Clean is pressed.
+func TestFlowCancelJustAfterClean(t *testing.T) {
+	f := newFixture(t)
+	moving, release := make(chan struct{}), make(chan struct{})
+	f.deps.Trash = func(string) error {
+		moving <- struct{}{}
+		<-release
+		return nil
+	}
+	f.deps.Dashboard = func(string) error { t.Error("opened the dashboard while cleaning"); return nil }
+	f.start()
+	review := f.ui.next(t)
+	review.OnButton(ButtonClean)
+	f.ui.next(t) // cleaning
+	<-moving
+
+	if !review.OnButton(ButtonDetails) {
+		t.Error("Details closed the dialog while an item was being moved")
+	}
+	if !review.OnButton(taskdialog.ButtonCancel) {
+		t.Fatal("Cancel closed the dialog while an item was being moved")
+	}
+	if p := f.ui.next(t); p.Heading != "Stopping after the current item…" {
+		t.Errorf("page = %q", p.Heading)
+	}
+	close(release)
+	f.ui.next(t) // result
+	<-f.saved
+}
+
+// The result replaces the cleaning page a moment after the work ends. A press in between must not
+// put "Stopping…" over the result, because nothing would ever replace it.
+func TestFlowCancelJustAfterCleaningEnds(t *testing.T) {
+	f := newFixture(t)
+	f.start()
+	f.ui.next(t).OnButton(ButtonClean)
+	cleaning := f.ui.next(t)
+	if p := f.ui.next(t); p.Heading != "Cleaned 2.0 MB" {
+		t.Fatalf("page = %q", p.Heading)
+	}
+	if !cleaning.OnButton(taskdialog.ButtonCancel) {
+		t.Error("the dialog closed without showing the result")
+	}
+	f.ui.expectQuiet(t)
 }

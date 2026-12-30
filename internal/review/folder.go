@@ -42,7 +42,22 @@ func CheckFolder(folder string, sys SystemFolders) string {
 	if err != nil {
 		return refuseMissing
 	}
-	return checkLocation(real, sys)
+	return checkLocation(real, sys.resolved())
+}
+
+// resolved follows links in the system folders themselves, such as a profile moved to another drive.
+func (sys SystemFolders) resolved() SystemFolders {
+	resolve := func(dir string) string {
+		if real, err := platform.RealPath(dir); err == nil {
+			return real
+		}
+		return dir
+	}
+	out := SystemFolders{Home: resolve(sys.Home)}
+	for _, dir := range sys.Protected {
+		out.Protected = append(out.Protected, resolve(dir))
+	}
+	return out
 }
 
 func checkLocation(folder string, sys SystemFolders) string {

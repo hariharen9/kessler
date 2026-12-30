@@ -6,6 +6,11 @@ import (
 	"strings"
 )
 
+// UnverifiedMessage explains why nothing in a repository from Scanner.UnverifiedRepos is offered.
+func UnverifiedMessage(repo string) string {
+	return fmt.Sprintf(`Git could not check %s, so Kessler left it alone. Run "git status" there to see why.`, repo)
+}
+
 // genericDirNames are subfolder names that mean nothing on their own
 // (e.g. Tauri's "src-tauri", Android's "app", monorepo "frontend"/"packages/web").
 var genericDirNames = map[string]bool{

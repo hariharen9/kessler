@@ -170,8 +170,7 @@ func subject(names []string) string {
 func unverifiedLines(repos []string) string {
 	var lines []string
 	for _, repo := range repos {
-		lines = append(lines, fmt.Sprintf(
-			`Git could not check %s, so Kessler left it alone. Run "git status" there to see why.`, filepath.Base(repo)))
+		lines = append(lines, engine.UnverifiedMessage(filepath.Base(repo)))
 	}
 	return shortList(lines)
 }

@@ -128,6 +128,7 @@ type UIModel struct {
 	lastFreedSpace int64
 	lastScanDur    time.Duration
 	scanErr        error
+	unverified     []string // repositories git could not check
 
 	// Live scan telemetry
 	scanDirsChecked   int
@@ -139,17 +140,17 @@ type UIModel struct {
 	scanQuoteIndex    int
 
 	// Cleaning state
-	wasNukeRequest     bool
-	permanent          bool
-	totalToClean       int
-	cleanedCount       int
-	freedSpace         int64
-	currentCleaning    string
-	cleaningQueue      []engine.CleanItem
-	failedTrashItems   []engine.CleanItem
-	cleanSnap          *engine.ProcessSnapshot
-	activeProjects     map[string][]engine.ActiveProcess
-	blockedCount       int
+	wasNukeRequest   bool
+	permanent        bool
+	totalToClean     int
+	cleanedCount     int
+	freedSpace       int64
+	currentCleaning  string
+	cleaningQueue    []engine.CleanItem
+	failedTrashItems []engine.CleanItem
+	cleanSnap        *engine.ProcessSnapshot
+	activeProjects   map[string][]engine.ActiveProcess
+	blockedCount     int
 
 	// Global Caches (Tab 2)
 	globalCaches       []engine.GlobalCache
@@ -185,6 +186,7 @@ type scanProgressMsg struct {
 
 type scanCompleteMsg struct {
 	projects   []engine.Project
+	unverified []string
 	dangerZone []string
 	elapsed    time.Duration
 	err        error
@@ -342,6 +344,7 @@ func (m *UIModel) startScanCmd() tea.Cmd {
 		})
 		ch <- scanCompleteMsg{
 			projects:   projects,
+			unverified: scanner.UnverifiedRepos(),
 			dangerZone: scanner.Config.DangerZone,
 			elapsed:    time.Since(start),
 			err:        err,
@@ -658,6 +661,7 @@ func (m UIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.scanErr = nil
 		m.projects = msg.projects
+		m.unverified = msg.unverified
 		m.dangerZone = msg.dangerZone
 		m.lastScanDur = msg.elapsed
 		m.state = stateResults

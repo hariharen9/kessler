@@ -116,10 +116,21 @@ func (m UIModel) viewProjectsTab() string {
 		summary += fmt.Sprintf(" • %s", m.lastScanDur.Round(time.Millisecond))
 	}
 	left.WriteString(" " + m.search.View() + "\n")
-	left.WriteString(t.fg(t.Subtext).Render(truncateRight(summary, leftW)) + "\n\n")
+	left.WriteString(t.fg(t.Subtext).Render(truncateRight(summary, leftW)) + "\n")
+	if n := len(m.unverified); n > 0 {
+		warning := fmt.Sprintf(" ! Git could not check %d repositories, so they were left alone", n)
+		if n == 1 {
+			warning = fmt.Sprintf(" ! Git could not check %s, so it was left alone", filepath.Base(m.unverified[0]))
+		}
+		left.WriteString(t.fg(t.Warning).Render(truncateRight(warning, leftW)) + "\n")
+	}
+	left.WriteString("\n")
 
 	if len(filtered) == 0 {
-		msg := " No project artifacts match the current filters. Orbit is clear!"
+		msg := " No project artifacts match the current filters."
+		if len(m.unverified) == 0 {
+			msg += " Orbit is clear!"
+		}
 		if m.includeDeep {
 			left.WriteString(t.fg(t.Success).Render(msg) + "\n")
 		} else {
@@ -128,6 +139,9 @@ func (m UIModel) viewProjectsTab() string {
 		}
 	} else {
 		listRows := maxInt(5, m.effectiveHeight()-14)
+		if len(m.unverified) > 0 {
+			listRows = maxInt(5, listRows-1)
+		}
 		start := cursor - listRows/2
 		if start < 0 {
 			start = 0

@@ -75,3 +75,27 @@ func TestFoldersCoversThisMachine(t *testing.T) {
 		t.Errorf("home: %q", got)
 	}
 }
+
+// Some people move their profile to another drive and leave a junction behind.
+func TestCheckFolderWhenHomeIsAJunction(t *testing.T) {
+	base := t.TempDir()
+	realHome := filepath.Join(base, "D", "me")
+	for _, dir := range []string{".vscode", "AppData", "code"} {
+		if err := os.MkdirAll(filepath.Join(realHome, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	home := filepath.Join(base, "me")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", home, realHome).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v %s", err, out)
+	}
+	sys := SystemFolders{Home: home, Protected: []string{filepath.Join(home, "AppData")}}
+
+	for _, root := range []string{home, realHome} {
+		for dir, want := range map[string]string{"": refuseHome, ".vscode": refuseTools, "AppData": refuseSystem, "code": ""} {
+			if got := CheckFolder(filepath.Join(root, dir), sys); got != want {
+				t.Errorf("CheckFolder(%q) = %q, want %q", filepath.Join(root, dir), got, want)
+			}
+		}
+	}
+}
